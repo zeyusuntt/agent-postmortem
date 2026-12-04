@@ -33,7 +33,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import hook_gate, state, workers
+from . import hook_gate, state, worker_sends, workers
 
 POLL_SECONDS = 20.0
 # Set by the run.sh of a plugin whose hooks.json starts this watcher. An older plugin's run.sh sets
@@ -116,6 +116,8 @@ class _Watch:
         gate = hook_gate._read_gate(hook_gate._gate_path(str(main_path))) or {}
         self.table = gate.get("workers") if isinstance(gate.get("workers"), dict) else {}
         self.observed: list[dict] = []
+        self.send_jobs: dict[str, dict] = {}
+        self.sessions = gate.get("worker_sessions", {})
         self.check_next = True
         self.recheck_at: float | None = None
         self.stall_turn = gate.get("stall_turn") if isinstance(gate.get("stall_turn"), int) else 0
@@ -186,7 +188,8 @@ class _Watch:
         record = record if isinstance(record, dict) else {}
         if self._another_owner(record):
             return 0
-        changed, fresh = hook_gate._worker_changes(str(self.main_path), {"workers": self.table})
+        changed, fresh = hook_gate._worker_changes(
+            str(self.main_path), {"workers": self.table, "worker_sessions": self.sessions})
         if fresh is not None:
             self.table = fresh
         if changed or self.check_next or (self.recheck_at is not None and now >= self.recheck_at):
@@ -197,10 +200,13 @@ class _Watch:
             self.observed = check.observed
             self.recheck_at = check.recheck_at
             self.stall_turn = check.stall_turn
-            self.check_next = False
-        # a job removed since it was read has nothing left to say
-        self.observed = [w for w in self.observed if not workers.job_gone(
-            workers.job_file(self.follower.jobs_root, w["short"]))]
+            self.check_next = check.pending
+            self.send_jobs = check.send_jobs
+            self.sessions = check.sessions
+        # a job removed since it was read has nothing left to say but that it is gone
+        self.observed = [w for w in self.observed if w["identity"] == workers.GONE_IDENTITY
+                         or not workers.job_gone(
+                             workers.job_file(self.follower.jobs_root, w["short"]))]
         told = self.hooks_cli._told_workers(record)
         lines, quiet = workers.due(told, self.observed, self.hooks_cli._finishes(record))
         # an ordinary finish wakes at most once per worker since its last trouble; a later one
@@ -211,6 +217,7 @@ class _Watch:
         reported = self.live.key_set(record.get("reported"))
         commands, watched_commands = self._commands(now, reported)
         if not fresh_lines and not commands and not held and not quiet \
+                and not self.check_next and not self.send_jobs \
                 and not self._worth_watching(told, now) and not watched_commands:
             return 0
         if now - self.started >= DEADLINE_SECONDS:
@@ -219,8 +226,12 @@ class _Watch:
             self.check_next = True  # the grace runs on the clock, with no file changing
         last = record.get("last_wake")
         cooling = isinstance(last, (int, float)) and now - last < WAKE_COOLDOWN_SECONDS
-        if quiet or ((fresh_lines or commands) and not cooling):
-            return self._claim(now, commands)
+        if (quiet or self.send_jobs or self.check_next
+                or ((fresh_lines or commands) and not cooling)):
+            code = self._claim(now, commands)
+            if held:
+                self.check_next = True  # keep the delivery grace independent of send cursors
+            return code
         return None
 
     def _another_owner(self, record: dict) -> bool:
@@ -248,15 +259,16 @@ class _Watch:
             if not (isinstance(row, list) and len(row) == 3):
                 continue
             identity = str(row[2])
-            if not identity.startswith(("working/", "blocked/")) or workers.job_gone(
+            if not identity.startswith(workers.LIVE_IDENTITIES) or workers.job_gone(
                     workers.job_file(self.follower.jobs_root, short)):
                 continue  # settled, or its job was removed
-            if identity.startswith("working/"):
-                return True
-            if identity.startswith("blocked/"):
+            if identity.startswith(("blocked/", "crashed/")):
+                # told, and unchanged for long: a crash Claude Code did not restart is settled too
                 old = now - row[0] / 1e9 > OLD_TOLD_SECONDS and told.get(short) == identity
                 if not old:
                     return True
+                continue
+            return True  # working, or a process restarting
         return False
 
     def _claim(self, now: float, commands: list[tuple[dict, str]]) -> int | None:
@@ -265,12 +277,22 @@ class _Watch:
         quiet: dict[str, str] = {}
         shown: list[dict] = []
         dropped: list[str] = []
+        sends: list[dict] = []
+        send_shown: set[str] = set()
+        keys = [key for _command, key in commands]
+        base_keys = list(keys)
 
         def before(record: dict) -> None:
             decision["owner_lost"] = self._another_owner(record)
             last = record.get("last_wake")
             decision["cooling"] = isinstance(last, (int, float)) \
                 and now - last < WAKE_COOLDOWN_SECONDS
+            keys[:] = base_keys
+            sends.clear()
+            if not decision["owner_lost"]:
+                sends.extend(worker_sends.refresh(record, self.main_path, self.send_jobs,
+                                                   deadline=time.monotonic() + 2.0))
+                keys.extend(n["key"] for n in sends)
             # decided again inside the lock: the per-call hook may have told it since the poll
             due, silent = workers.due(self.hooks_cli._told_workers(record), self.observed,
                                       self.hooks_cli._finishes(record))
@@ -283,6 +305,15 @@ class _Watch:
                 dropped.extend(won)
                 return None
             parts = [_PREFIX]
+            for notice in sends:
+                if notice["key"] not in won:
+                    continue
+                line = worker_sends.line(notice, now)
+                if len("\n".join([*parts, line])) > _BUDGET:
+                    dropped.append(notice["key"])
+                    continue
+                parts.append(line)
+                send_shown.add(notice["key"])
             for worker in sorted(lines, key=lambda w: w["class"] not in workers.TROUBLE):
                 line = workers.line(worker)
                 if len("\n".join([*parts, line])) > _BUDGET:
@@ -307,12 +338,20 @@ class _Watch:
         def after(record: dict) -> None:
             if decision["owner_lost"]:
                 return
+            self.check_next = worker_sends.finish(
+                record, send_shown, self.live.key_set(record.get("reported")))
+            self.send_jobs = {}
+            if (quiet or shown) and not record.get(self.live.SCRATCH):
+                from . import events  # only when a worker's state was recorded
+
+                events.log_recorded(record, self.observed,
+                                    set(quiet) | {w["short"] for w in shown},
+                                    self.main_path.stem, self.hooks_cli._told_workers(record))
             workers.save_told(record, self.table, quiet, shown)
             record["seen"] = now
             if decision["code"] == 2:
                 record["last_wake"] = now
 
-        keys = [key for _command, key in commands]
         _won, text = self.live.claim_deliveries(
             self.main_path, keys, self.store_path, then=then, unclaim=lambda: dropped,
             strict=True, before=before, after=after)
@@ -331,7 +370,8 @@ class _Watch:
         gate = hook_gate._read_gate(path)
         if gate is not None:
             hook_gate._write_gate(path, {**gate, "workers": self.table, "pending": True,
-                                         "stall_turn": self.stall_turn})
+                                         "stall_turn": self.stall_turn,
+                                         "worker_sessions": self.sessions})
 
     def _last_wake(self, now: float) -> int | None:
         """At the deadline, with work still out: one wake that says so, under the same rules as any

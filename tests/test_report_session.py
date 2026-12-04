@@ -63,7 +63,7 @@ def test_session_summary_line_reports_subagents_and_marks_retries_not_observable
 def test_session_summary_line_counts_interrupted_and_unattributed():
     run = _load("session_unattributed_long")
     line = report._session_summary_line(run)
-    assert "1 subagents, 1 interrupted (1 unattributed)" in line
+    assert "1 subagent, 1 interrupted (1 unattributed)" in line  # the singular (2026-11-18)
     assert "retries not observable" in line
 
 

@@ -99,7 +99,8 @@ def _session_finding(run: Run) -> Finding:
     wasted_seconds = sum(attempt_seconds(attempt) for attempt in run_wasted_attempts(run))
 
     title = (
-        f"session ran {format_duration(run_seconds)}; {child_count} subagents "
+        f"session ran {format_duration(run_seconds)}; {child_count} "
+        f"{'subagent' if child_count == 1 else 'subagents'} "
         f"used {format_duration(child_seconds)} of agent time"
     )
     metrics = {

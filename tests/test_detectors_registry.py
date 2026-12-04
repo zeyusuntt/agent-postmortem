@@ -115,8 +115,16 @@ def test_every_other_detector_applies_to_both_kinds():
     # 'result' event ever populates. workflow_failed joins them in v0.3 N2:
     # a session carries no Workflow launch and no Run.lifecycle at all (D11).
     workflow_only = {"silent_retry", "attempt_failed", "claim_contradiction", "workflow_failed"}
+    # session_limit reads only a session's own main transcript: a Workflow attempt that ended on
+    # a usage limit is attempt_failed's (2026-11-18); session_restarted reads the note Claude
+    # Code writes into a restarted session's own transcript (2026-11-18); send_undelivered reads
+    # the SendMessage results of a session's own main transcript (2026-11-19)
+    session_only = {"session_limit", "session_restarted", "send_undelivered"}
     for detector in all_detectors():
         if detector.id in workflow_only:
+            continue
+        if detector.id in session_only:
+            assert detector.kinds == frozenset({"session"}), detector.id
             continue
         assert detector.kinds == frozenset({"workflow", "session"}), detector.id
 

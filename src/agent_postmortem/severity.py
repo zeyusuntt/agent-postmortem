@@ -54,6 +54,9 @@ VOCAB: dict[str, frozenset[str]] = {
 
 # detector id -> its input names, in the order the diagnostic prints them.
 INPUT_NAMES: dict[str, tuple[str, ...]] = {
+    "session_limit": (),
+    "session_restarted": (),
+    "send_undelivered": ("position",),
     "workflow_failed": ("terminal",),
     "attempt_failed": ("recovered",),
     "silent_retry": ("recovered", "work_risk"),
@@ -118,6 +121,9 @@ RULES: dict[str, list[tuple[tuple, str]]] = {
     ],
     "bash_backgrounded": [((), "minor")],
     "bash_timeout": [((), "minor")],
+    "session_limit": [((), "major")],
+    "session_restarted": [((), "minor")],
+    "send_undelivered": [(("final",), "major"), (("non_final",), "minor")],
     "tool_json_error": [((), "minor")],
     "classifier_unavailable": [((), "minor")],
     "git_cwd_mismatch": [((), "minor")],

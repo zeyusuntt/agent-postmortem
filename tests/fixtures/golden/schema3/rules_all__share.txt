@@ -38,7 +38,7 @@ exit=0
     {
       "rule_id": "R-NO-LONG-BASH",
       "title": "Never run a Bash command that can outlive its timeout",
-      "count": 4
+      "count": 5
     },
     {
       "rule_id": "R-RETRY-SAFE",
@@ -58,7 +58,7 @@ exit=0
     {
       "rule_id": "R-USAGE-LIMIT",
       "title": "Do not relaunch before a usage limit resets",
-      "count": 3
+      "count": 6
     }
   ]
 }

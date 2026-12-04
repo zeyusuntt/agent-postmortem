@@ -532,3 +532,35 @@ are not fixtures here: both are built with `tmp_path` directly in
 past this directory's 2000-char fixture line limit (docs/DESIGN.md 5.4) and
 a chmod-based unreadable file cannot be represented as tracked fixture
 content at all.
+
+### `session_limit_terminal`, `session_limit_weekly`, `session_limit_5h`, `session_limit_later_work`
+
+Synthetic session cases under `-tmp-synthetic-project`, using only the fake
+session UUID and `/tmp/synthetic-project` cwd. They contain no child agents.
+Each main transcript has a clearly synthetic user prompt and a runtime usage-limit
+message, with reset time `12:10am`. The first three yield one major `session_limit`
+finding, `count` 1, `R-USAGE-LIMIT`, `agent_id` null, and verdict `DEGRADED`.
+Evidence points at the main transcript's line 2. The later-work case appends an
+ordinary synthetic assistant response and yields no `session_limit` finding.
+
+### `attempt_failed_5h`
+
+Flat synthetic workflow layout with one failed attempt, fake agent id
+`af500000000000001`, and `/tmp/synthetic-project` cwd. Its last assistant entry
+starts with the exact runtime prefix `You've hit your 5-hour limit · resets `.
+Expected: one major `attempt_failed` finding, cause `usage_limit_5h`, `retry_now`
+`no`, reset time `12:10am`, and rule `R-USAGE-LIMIT`. Evidence is transcript
+line 2. Kept separate from `attempt_failed_causes` to preserve existing goldens.
+
+### `send_undelivered_offline`, `send_undelivered_delivered`
+
+Synthetic session cases under `-tmp-synthetic-project`, using only the fake session UUID and
+`/tmp/synthetic-project` cwd, with no child agents. Each main transcript has a synthetic prompt
+and SendMessage calls to `synthetic-tower (3)`, `synthetic-tower` or
+`bridge:session_synthetic`, each answered in Claude Code's result shapes: `success` false with
+`No agent named ... is reachable`, `success` true ending with the offline clause `it is offline
+right now \u2014 delivery is queued until that machine reconnects)`, and `success` true with
+`delivery is not confirmed`. The offline case (a failed send, then two queued ones) yields one
+major `send_undelivered` finding, `2 of 3 messages ... its last message is one of them`, evidence
+at lines 5 and 7, verdict `DEGRADED`. The delivered case (a failed send, then a bridge send that
+says only `delivery is not confirmed`) yields none.

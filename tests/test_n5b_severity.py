@@ -36,6 +36,9 @@ LATER_SUCCESS = ("yes", "no")
 
 # detector -> (input names in order, vocabulary per input)
 INPUTS = {
+    "session_limit": ((), ()),
+    "session_restarted": ((), ()),
+    "send_undelivered": (("position",), (POSITION,)),
     "workflow_failed": (("terminal",), (TERMINAL,)),
     "attempt_failed": (("recovered",), (RECOVERED,)),
     "silent_retry": (("recovered", "work_risk"), (RECOVERED, WORK_RISK)),
@@ -57,6 +60,12 @@ INPUTS = {
 
 def _expected(detector: str, values: tuple) -> str:
     """The DESIGN rule, row by row."""
+    if detector == "session_limit":
+        return "major"
+    if detector == "session_restarted":
+        return "minor"
+    if detector == "send_undelivered":
+        return "major" if values == ("final",) else "minor"
     if detector == "workflow_failed":
         return "major" if values == ("failed",) else ERROR
     if detector in ("attempt_failed", "structured_output_failure"):
@@ -97,6 +106,9 @@ def _expected(detector: str, values: tuple) -> str:
 
 
 HIGHEST = {
+    "session_limit": "major",
+    "session_restarted": "minor",
+    "send_undelivered": "major",
     "workflow_failed": "major",
     "attempt_failed": "major",
     "silent_retry": "major",

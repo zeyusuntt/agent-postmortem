@@ -72,11 +72,21 @@ TOOL_WAIT = "tool_wait"
 DELIVERED_WAITING = "delivered-waiting"
 DELIVERED = "delivered"
 WORKING = "working"
-STOPPED = "stopped"
+STOPPED = "stopped"  # by this session, or after it delivered: said nothing of
+STOPPED_OUTSIDE = "stopped-outside"  # before it finished, and by no command of this session
+CRASHED = "crashed"
+GONE = "gone"
 
 TROUBLE = frozenset({PERMISSION, QUESTION, WAITING_PROMPT, ERROR, UNKNOWN, FAILED, STALLED,
-                     TOOL_WAIT})
+                     TOOL_WAIT, STOPPED_OUTSIDE, CRASHED, GONE})
 INFORMATION = frozenset({DELIVERED_WAITING, DELIVERED})
+# A gate row whose job can still end without a word of its own: the job file that disappears is a
+# worker gone. `crashed`, then `resuming` and `running` (read as `working` while `tempo` is active)
+# are a process that died and the restart Claude Code makes of it (2.1.328, measured).
+LIVE_IDENTITIES = ("working/", "blocked/", "crashed/", "running/", "resuming/")
+GONE_IDENTITY = "gone//"
+# Classes after which a stop or a removal is the end of a worker that already said how it ended.
+_ENDED_CLASSES = frozenset({DELIVERED, DELIVERED_WAITING, FAILED, STOPPED, STOPPED_OUTSIDE, GONE})
 
 
 # --- the link ----------------------------------------------------------------------------------
@@ -121,6 +131,122 @@ def _segment_launches(segment, pre_bash) -> bool:
         return False
     as_words = [word for word in segment.words if word.text in flags]
     return not as_words or any(not word.quoted for word in as_words)
+
+
+_STOPPING = frozenset({"stop", "rm"})
+_TARGET_MAX = 64
+
+
+def stop_targets(command: object) -> set[str]:
+    """The workers a command stops or removes itself: each word after `claude stop` or `claude rm`
+    in a segment whose command word is `claude`, a short id or a name. An echo, a grep or a quoted
+    mention names none."""
+    if not isinstance(command, str) or "claude" not in command \
+            or ("stop" not in command and "rm" not in command):
+        return set()
+    from . import commands, pre_bash
+
+    targets: set[str] = set()
+    try:
+        segments = commands.lex(pre_bash._without_substitutions(command)).segments
+    except Exception:  # never a reason to fail a turn: this call simply stops nothing
+        return targets
+    for segment in segments:
+        words = [word.text for word in segment.words]
+        while words and (words[0] in _RESERVED or not words[0].strip("(")):
+            words = words[1:]
+        if words:
+            words[0] = words[0].lstrip("(")
+        try:
+            found = pre_bash._command_words(words)
+        except Exception:
+            continue
+        if len(found) < 3 or found[0].rsplit("/", 1)[-1] != "claude" or found[1] not in _STOPPING:
+            continue
+        targets.update(word.strip("()") for word in found[2:]
+                       if word and not word.startswith("-") and len(word) <= _TARGET_MAX)
+    targets.discard("")
+    return targets
+
+
+def settle(worker: dict, prior: object, targets: dict[str, float | None],
+           launched_at: object = None, launch_end: object = None) -> dict:
+    """A stopped worker is told only when it stopped before it finished and no command of this
+    session stopped it (the field test: a person's `claude stop` left the manager waiting on it).
+    `prior` is the identity last told or recorded; `targets` what this session's own `claude stop`
+    and `claude rm` named, with when. Only a stop proven later than this worker's launch counts,
+    since a name can be reused: one with no time, or in the launching call itself, proves
+    nothing."""
+    if worker["class"] not in (STOPPED, GONE):
+        return worker
+    parts = prior.split("/") if isinstance(prior, str) else []
+    ended = len(parts) > 1 and parts[1] in _ENDED_CLASSES
+    after = launch_end if isinstance(launch_end, (int, float)) else launched_at
+
+    def after_launch(when: object) -> bool:
+        return isinstance(when, (int, float)) and isinstance(after, (int, float)) and when > after
+
+    own = any(value in targets and after_launch(targets[value])
+              for value in (worker["short"], worker.get("name"), worker.get("job_name")) if value)
+    if ended or own:
+        return {**worker, "class": STOPPED}
+    return {**worker, "class": STOPPED_OUTSIDE if worker["class"] == STOPPED else GONE}
+
+
+# What Claude Code writes into a background session's own transcript, as a meta user entry, when
+# it restarts the session after its process died (2.1.328, a SIGKILLed worker), about 14 s after.
+RESTART_NOTE = b"this session was automatically restarted after its process exited unexpectedly"
+RESTART_STATES = frozenset({"resuming", "running"})
+RESTART_IDENTITIES = ("resuming/", "running/")
+_RESTART_TAIL_BYTES = 1 << 18
+_SESSION_ID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]{7,63}")
+
+
+def restarted_since(projects_root, data: dict, since: float,
+                    pending: bool = False) -> float | None:
+    """When a job that reads `resuming` or `running` was restarted after its process died, by the
+    note in the end of its own transcript, if that is after `since`; else None. Read only for
+    those two words, which a fresh launch and a resumed worker never showed, so the 10 s of
+    `crashed` a check can miss still come to light, and for a working job whose last look read
+    one of them (`pending`): the note can land after that look, and the job be working again by
+    the next."""
+    if data.get("state") not in RESTART_STATES \
+            and not (pending and effective_state(data) == "working"):
+        return None
+    session_id = data.get("sessionId")
+    if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
+        return None
+    try:
+        found = sorted(Path(projects_root).glob(f"*/{session_id}.jsonl"))[:1]
+        if not found or not stat.S_ISREG(os.stat(found[0]).st_mode):
+            return None  # a FIFO with no writer would hold the open for ever
+        size = os.stat(found[0]).st_size
+        with found[0].open("rb") as handle:
+            handle.seek(max(0, size - _RESTART_TAIL_BYTES))
+            tail = handle.read(_RESTART_TAIL_BYTES)
+    except OSError:
+        return None
+    for raw in reversed(tail.split(b"\n")):
+        if RESTART_NOTE not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "user" or not entry.get("isMeta"):
+            continue  # the words quoted by someone, not the note
+        when = _instant(entry.get("timestamp"))
+        return when if when is not None and when >= since else None
+    return None
+
+
+def gone_view(short: str, name: str | None) -> dict:
+    """A worker whose job file was removed while the last look found it live. Its job's own name
+    is gone with the file: a job renamed after its launch and removed by the new name reads as
+    removed by someone else (a stated limit, 4.14.5)."""
+    clean = name_of({}, short, name)
+    return {"short": short, "name": clean, "class": GONE, "label": None, "age": 0.0,
+            "identity": GONE_IDENTITY}
 
 
 def launched_ids(text: object) -> dict[str, str | None]:
@@ -310,6 +436,8 @@ def classify(data: dict) -> tuple[str | None, str | None]:
         return WORKING, None
     if word == "stopped":
         return STOPPED, None
+    if word == "crashed":
+        return CRASHED, None
     return None, None
 
 
@@ -333,6 +461,8 @@ def identity(data: dict, cls: str | None = None) -> str:
     does not."""
     cls = classify(data)[0] if cls is None else cls
     word = effective_state(data)
+    if data.get("state") in RESTART_STATES and word == "working":
+        word = data["state"]  # read as working while active, and still a restart to check
     needs = _text(data.get("needs")) if word == "blocked" else ""  # else it is a stale leftover
     if needs:
         import hashlib  # only for a job file that changed
@@ -364,8 +494,14 @@ def view(short: str, path: str, data: dict, now: float, printed: str | None = No
         age = max(0.0, now - os.stat(path).st_mtime)
     except OSError:
         age = 0.0
-    return {"short": short, "name": name_of(data, short, printed), "class": cls, "label": label,
-            "age": age, "identity": identity(data, cls)}
+    job_name = data.get("name") if isinstance(data.get("name"), str) else None
+    session_id = data.get("sessionId") if isinstance(data.get("sessionId"), str) else None
+    worker = {"short": short, "name": name_of(data, short, printed), "class": cls, "label": label,
+              "age": age, "identity": identity(data, cls), "job_name": job_name,
+              "session_id": session_id}
+    if cls == CRASHED:
+        worker["restart_at"] = now - age  # its restart note follows within seconds
+    return worker
 
 
 def is_silent_first_look(worker: dict) -> bool:
@@ -470,6 +606,16 @@ def line(worker: dict) -> str:
         return (f"{who} has had {reason_words(cls, worker.get('label'))} for {age}. It may be "
                 f"stuck on something outside Claude Code, such as a dialog or a prompt a tool "
                 f"opened, or just slow: claude attach {short}")
+    if cls == STOPPED_OUTSIDE:
+        return (f"{who} was stopped {age} ago before it finished, not by a claude stop this "
+                f"session ran: claude logs {short}")
+    if cls == CRASHED:
+        return (f"{who} exited unexpectedly {age} ago. Claude Code restarts such a worker by "
+                f"itself, and it may run its last step again: claude logs {short}")
+    if cls == GONE:
+        return (f"{who} is gone: its job was removed before it finished, not by a claude rm this "
+                f"session ran. Nothing more will come from it; relaunch it if the work is still "
+                f"needed")
     if cls == DELIVERED_WAITING:
         return f"{who} delivered {age} ago and waits for your reply: claude logs {short}"
     if worker.get("finishes"):
@@ -486,7 +632,12 @@ def save_told(record: dict, known, quiet: dict[str, str], shown: list[dict]) -> 
     counts = record.get("worker_finishes") if isinstance(record.get("worker_finishes"), dict) \
         else {}
     table = {**table, **quiet, **{w["short"]: w["identity"] for w in shown}}
+    restarts = record.get("worker_restarts") if isinstance(record.get("worker_restarts"), dict) \
+        else {}
     for worker in shown:
+        if worker["class"] == CRASHED:
+            at = worker.get("restart_at")
+            restarts[worker["short"]] = at if isinstance(at, (int, float)) else None
         if worker["class"] == DELIVERED:
             count = counts.get(worker["short"])
             counts[worker["short"]] = (count if isinstance(count, int) else 0) + 1
@@ -494,4 +645,6 @@ def save_told(record: dict, known, quiet: dict[str, str], shown: list[dict]) -> 
             counts.pop(worker["short"], None)
     record["workers"] = {short: value for short, value in table.items() if short in known}
     record["worker_finishes"] = {short: value for short, value in counts.items()
+                                 if short in known}
+    record["worker_restarts"] = {short: value for short, value in restarts.items()
                                  if short in known}

@@ -215,9 +215,10 @@ def format_duration(seconds: float) -> str:
 
 
 def final_event(events: Sequence[Event]) -> Event | None:
-    """The last event whose raw_type is not exactly "attachment" (docs/DESIGN.md
-    4.13.2). Shared by attempt_failed and watch so both read one cause source."""
-    return next((ev for ev in reversed(events) if ev.raw_type != "attachment"), None)
+    """The last user or assistant entry's last event (docs/DESIGN.md 4.13.2).
+    Tool-use, tool-result and thinking events count by raw_type. Shared by
+    attempt_failed, session_limit and watch so they read the same cause source."""
+    return next((ev for ev in reversed(events) if ev.raw_type in ("user", "assistant")), None)
 
 
 def meaningful_event_before(attempt: Attempt, index: int) -> Event | None:

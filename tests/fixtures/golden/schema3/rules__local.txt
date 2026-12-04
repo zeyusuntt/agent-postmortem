@@ -16,6 +16,16 @@ exit=0
       "count": 7
     },
     {
+      "rule_id": "R-USAGE-LIMIT",
+      "title": "Do not relaunch before a usage limit resets",
+      "count": 6
+    },
+    {
+      "rule_id": "R-NO-LONG-BASH",
+      "title": "Never run a Bash command that can outlive its timeout",
+      "count": 5
+    },
+    {
       "rule_id": "R-CODEX-CONTRACT",
       "title": "Give a Codex reviewer an unambiguous read or write contract",
       "count": 4
@@ -24,16 +34,6 @@ exit=0
       "rule_id": "R-MONITOR-RETRIES",
       "title": "Monitor a workflow for silent retries",
       "count": 4
-    },
-    {
-      "rule_id": "R-NO-LONG-BASH",
-      "title": "Never run a Bash command that can outlive its timeout",
-      "count": 4
-    },
-    {
-      "rule_id": "R-USAGE-LIMIT",
-      "title": "Do not relaunch before a usage limit resets",
-      "count": 3
     },
     {
       "rule_id": "R-SCALAR-SCHEMA",

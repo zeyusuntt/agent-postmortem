@@ -223,4 +223,6 @@ def test_p12_limit_zero_with_candidates_is_not_nothing_needs_attention(
     _live_degraded_workflow(root, now)
     code, out, _err = _scan(capsys, root, "--limit", "0")
     assert "nothing needs attention" not in out
-    assert out.splitlines()[0].startswith("NEEDS ATTENTION (1 of 1 runs; showing 0")
+    # docs/DESIGN.md 4.15.4: fresh fixtures have under 7 days of logs, so one ISSUES line opens
+    assert out.splitlines()[0].startswith("ISSUES  1; none called new, since the logs start ")
+    assert out.splitlines()[1].startswith("NEEDS ATTENTION (1 of 1 runs; showing 0")

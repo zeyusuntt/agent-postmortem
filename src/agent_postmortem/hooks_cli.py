@@ -953,7 +953,8 @@ def _format_notify_lines(notifications: list[_NotifyInfo], redactor: Redactor) -
         finding_plural = "" if total_findings == 1 else "s"
         lines.append(
             redactor(
-                f"{worst.verdict_word}{suffix}  {len(group)} subagents finished, "
+                f"{worst.verdict_word}{suffix}  {len(group)} "
+                f"{'subagent' if len(group) == 1 else 'subagents'} finished, "
                 f"{total_findings} finding{finding_plural}  {run_id}  "
             )
             + f"{_POSTMORTEM_HINT} {redactor(run_id)}"
@@ -1742,7 +1743,10 @@ def _make_deliver(found: list[tuple[dict, str]], commands: list[tuple[dict, str]
     commands, then a worker that delivered; what does not fit stays due."""
 
     def deliver() -> str | None:
-        if not found and not commands and not check.observed and not check.test_alert:
+        from . import worker_sends
+
+        if not found and not commands and not check.observed and not check.test_alert \
+                and not check.send_enabled:
             return None
 
         dropped: list[str] = []
@@ -1751,8 +1755,18 @@ def _make_deliver(found: list[tuple[dict, str]], commands: list[tuple[dict, str]
         quiet: dict[str, str] = {}
         told: list[dict] = []
         alert: list[str] = []
+        sends: list[dict] = []
+        send_shown: set[str] = set()
+        keys = [key for _event, key in found] + [key for _c, key in commands]
+        base_keys = list(keys)
 
         def before(record: dict) -> None:
+            sends.clear()
+            send_shown.clear()
+            keys[:] = base_keys
+            sends.extend(worker_sends.refresh(record, main_path, check.send_jobs,
+                                               deadline=check.send_deadline))
+            keys.extend(n["key"] for n in sends)
             # a commit that fails runs this again for the fallback
             for held in (trouble, info, quiet, told):
                 held.clear()
@@ -1769,6 +1783,15 @@ def _make_deliver(found: list[tuple[dict, str]], commands: list[tuple[dict, str]
             events = [event for event, key in found if key in won]
             mine = [(c, key) for c, key in commands if key in won]
             parts: list[str] = list(alert)
+            for notice in sends:
+                if notice["key"] not in won:
+                    continue
+                line = worker_sends.line(notice, time.time())
+                if len("\n".join([*parts, line])) > _HOOK_BUDGET:
+                    dropped.append(notice["key"])
+                    continue
+                parts.append(line)
+                send_shown.add(notice["key"])
             for index, worker in enumerate(trouble):
                 line = workers.line(worker)
                 left = len(trouble) - index - 1 + len(events) + len(mine) + overflow + len(info)
@@ -1778,7 +1801,7 @@ def _make_deliver(found: list[tuple[dict, str]], commands: list[tuple[dict, str]
                 parts.append(line)
                 told.append(worker)
             room = _HOOK_BUDGET - (len("\n".join(parts)) + 1 if parts else 0)
-            unshown = len(trouble) - (len(parts) - len(alert))
+            unshown = len(trouble) - len(told)
             if not parts:
                 endings = message if all(k in won for _e, k in found) \
                     else _render_endings(events, main_path, follower, **reserve)
@@ -1810,13 +1833,21 @@ def _make_deliver(found: list[tuple[dict, str]], commands: list[tuple[dict, str]
             return "\n".join(parts) or None
 
         def after(record: dict) -> None:
+            worker_sends.finish(record, send_shown, live.key_set(record.get("reported")))
             if not quiet and not told:
                 return
+            # a record never saved logs nothing, nor outside the lock
+            if not record.get(live.SCRATCH):
+                from . import events  # only when a worker's state was recorded
+
+                events.log_recorded(record, check.observed,
+                                    set(quiet) | {w["short"] for w in told},
+                                    main_path.stem, _told_workers(record))
             workers.save_told(record, check.table, quiet, told)
             record["seen"] = time.time()
 
         _won, text = live.claim_deliveries(
-            main_path, [key for _event, key in found] + [key for _c, key in commands],
+            main_path, keys,
             follower.store_path, then=message_for, unclaim=lambda: dropped,
             before=before, after=after)
         return text
@@ -1825,6 +1856,7 @@ def _make_deliver(found: list[tuple[dict, str]], commands: list[tuple[dict, str]
     deliver.recheck_at = min(rechecks) if rechecks else None  # type: ignore[attr-defined]
     deliver.workers = check.table  # type: ignore[attr-defined]
     deliver.stall_turn = check.stall_turn  # type: ignore[attr-defined]
+    deliver.worker_sessions = check.sessions  # type: ignore[attr-defined]
     deliver.test_alert = check.test_alert  # type: ignore[attr-defined]
     return deliver
 
@@ -1848,6 +1880,10 @@ class _WorkerCheck:
     stall_turn: int = 0  # the next idle worker's turn at the stall read
     stall_any_size: bool = False  # the watcher's: no 3 s limit kills it, so it reads any session
     names: dict[str, str] = field(default_factory=dict)  # what each launch result printed
+    send_enabled: bool = False
+    send_jobs: dict[str, dict] = field(default_factory=dict)
+    send_deadline: float = 0.0
+    sessions: dict[str, str | None] = field(default_factory=dict)
     test_alert: bool = False  # `doctor --test-alert` left its flag (4.14.12)
 
 
@@ -1879,8 +1915,8 @@ def _worker_check(follower, payload: dict, cache: dict, started: float,
     from . import hook_gate
 
     now = time.time()
+    gate = hook_gate._read_gate(hook_gate._gate_path(str(follower.main_path))) or {}
     if previous is None:
-        gate = hook_gate._read_gate(hook_gate._gate_path(str(follower.main_path))) or {}
         previous = gate.get("workers") if isinstance(gate.get("workers"), dict) else {}
         if stall_turn is None and isinstance(gate.get("stall_turn"), int):
             stall_turn = gate["stall_turn"]
@@ -1906,10 +1942,35 @@ def _worker_check(follower, payload: dict, cache: dict, started: float,
                          names={short: launch["name"] for short, launch in known.items()
                                 if isinstance(launch.get("name"), str)},
                          test_alert=bool(payload) and "test_alert" in record)
-    check.pending = check.test_alert  # until a claim consumed it
+    check.send_enabled = bool(known)
+    check.send_deadline = started + _CALL_BUDGET_SECONDS
+    sessions = gate.get("worker_sessions")
+    check.sessions = dict(sessions) if isinstance(sessions, dict) else {}
+    check.pending = check.test_alert or bool(record.get("worker_send_pending"))
     if not known:
         return check
     told = _told_workers(record)
+    targets, before_call = _stop_targets(follower, payload, now)
+    launched_now = set(workers.payload_launches(payload))
+    restarts = record.get("worker_restarts") if isinstance(record.get("worker_restarts"), dict) \
+        else {}
+    cursors = record.get("worker_sends") if isinstance(record.get("worker_sends"), dict) else {}
+    named: list[bool] = []
+
+    def unstarted(short: str) -> bool:
+        """No session recorded for this job, or no send cursor while a named manager would keep
+        one (a gate or store from before 0.6.0, a check killed before its write): parsed as a
+        change, so its cursor starts now and not after the worker's next send."""
+        if short not in check.sessions:
+            return True
+        if isinstance(cursors.get(short), dict):
+            return False
+        if not named:
+            from . import worker_sends
+
+            named.append(worker_sends.manager(follower.main_path) is not None)
+        return named[0]
+
     parsed = 0
     # the file read longest ago first, so busy workers cannot hide another behind the limit
     for short in sorted(known, key=recorded):
@@ -1921,12 +1982,28 @@ def _worker_check(follower, payload: dict, cache: dict, started: float,
         if seen is not None and seen[2] == _NOT_THIS_SESSIONS:
             check.table[short] = seen
             continue
+        if signature is None and seen is not None \
+                and _went_away(follower.jobs_root, path, seen, told.get(short)):
+            worker = workers.settle(workers.gone_view(short, launch.get("name")),
+                                    told.get(short),
+                                    before_call if short in launched_now else targets,
+                                    launch.get("ts"), launch.get("end"))
+            check.table[short] = [0, 0, workers.GONE_IDENTITY]
+            check.observed.append(worker)
+            # its transcript outlives the job: one last read, by the session its cursor holds
+            saved = cursors.get(short) if isinstance(cursors.get(short), dict) else {}
+            session = saved.get("sessionId", check.sessions.get(short))
+            if isinstance(session, str):
+                check.send_jobs[short] = {"sessionId": session, "launch": launch.get("ts"),
+                                          "name": launch.get("name") or saved.get("name")}
+            continue
         if signature is None:
             # the gate sees it when it appears; a stat that failed once forgets nothing
             check.table[short] = seen if seen is not None else [0, 0, _NO_JOB_YET]
             continue
         if seen is not None and seen[:2] == signature \
-                and (told.get(short) == seen[2] or seen[2] == _UNREADABLE):
+                and (seen[2] == _UNREADABLE
+                     or told.get(short) == seen[2] and not unstarted(short)):
             check.table[short] = seen
             continue
         if parsed >= workers.PARSES_PER_CALL:
@@ -1948,11 +2025,22 @@ def _worker_check(follower, payload: dict, cache: dict, started: float,
         if not linked:
             check.table[short] = [*signature, _NOT_THIS_SESSIONS]
             continue
-        worker = workers.view(short, path, data, now, launch.get("name"))
+        session = data.get("sessionId")
+        # recorded even when missing, so a job with none is not parsed again as `unstarted`
+        check.sessions[short] = session if isinstance(session, str) else None
+        if isinstance(session, str):
+            check.send_jobs[short] = {"sessionId": session, "launch": launch.get("ts"),
+                                      "name": launch.get("name") or data.get("name")}
+        worker = _restart_view(follower, short, path, data, now, launch, seen, told.get(short),
+                               restarts.get(short)) \
+            or workers.view(short, path, data, now, launch.get("name"))
         if worker is None:
             check.table[short] = [*signature, workers.identity(data)]
             continue
         told_now = told.get(short)
+        worker = workers.settle(worker, told_now,
+                                before_call if short in launched_now else targets,
+                                launch.get("ts"), launch.get("end"))
         if worker["identity"] == f"working/{workers.WORKING}/" and isinstance(told_now, str) \
                 and told_now.startswith(f"working/{workers.TOOL_WAIT}/"):
             # the file moved, which says nothing of the call told about: `_worker_stall` reads that
@@ -1965,8 +2053,66 @@ def _worker_check(follower, payload: dict, cache: dict, started: float,
     lines, quiet = workers.due(told, check.observed, _finishes(record))
     # a change recorded with no line waits for its store write as well: else a
     # write that fails leaves the old identity there, and the same prompt coming back reads as told
-    check.pending = check.pending or bool(lines) or bool(quiet)
+    check.pending = check.pending or bool(lines) or bool(quiet) or bool(check.send_jobs)
     return check
+
+
+# A restart note this soon after a crash told is that crash's (measured: 14 s after the kill)
+_RESTART_NOTE_SECONDS = 600.0
+
+
+def _restart_view(follower, short: str, path: str, data: dict, now: float, launch: dict,
+                  seen: list | None, told_now: object, told_restart: object) -> dict | None:
+    """A worker past its `crashed` state, told as crashed when its own transcript says it was
+    restarted since the last look and since the last crash told of it (4.14.5). A look at a
+    restart word leaves the read pending into the first look at a working job, since the note
+    can land after that look and the job read `working` by the next (whole-release review)."""
+    pending = seen is not None and isinstance(seen[2], str) \
+        and seen[2].startswith(workers.RESTART_IDENTITIES)
+    if (data.get("state") not in workers.RESTART_STATES and not pending) \
+            or (isinstance(told_now, str) and told_now.startswith("crashed/")):
+        return None
+    last = launch.get("ts")
+    if not isinstance(last, (int, float)):
+        return None
+    # from its launch, not from the last look: the gate moves a job's signature on without this
+    # read, so a note written after the first look at `resuming` would fall before it
+    since = last - workers.LAUNCH_SLACK_SECONDS
+    if isinstance(told_restart, (int, float)):
+        since = max(since, told_restart + _RESTART_NOTE_SECONDS)
+    when = workers.restarted_since(follower.main_path.parent.parent, data, since, pending)
+    if when is None or now - when > workers.FIRST_LOOK_TROUBLE_SECONDS:
+        return None  # a restart a day old is not news
+    worker = workers.view(short, path, {**data, "state": "crashed", "tempo": "idle"}, now,
+                          launch.get("name"))
+    return {**worker, "age": max(0.0, now - when), "restart_at": when} \
+        if worker is not None else None
+
+
+def _stop_targets(follower, payload: dict, now: float) -> tuple[dict[str, float | None],
+                                                                 dict[str, float | None]]:
+    """What this session's own `claude stop` and `claude rm` named, with when: (from its
+    transcript, with the call this hook runs for added, which the transcript may not hold yet;
+    the transcript's alone). The second is for a worker this very call launched: a stop in the call
+    that launched it is no stop of it, whenever the hook runs."""
+    targets = {target: when for target, when in follower.main.worker_stops.items()
+               if isinstance(target, str)}
+    with_call = dict(targets)
+    tool_input = payload.get("tool_input") if payload.get("tool_name") == "Bash" else None
+    if isinstance(tool_input, dict):
+        with_call.update({target: now
+                          for target in workers.stop_targets(tool_input.get("command"))})
+    return with_call, targets
+
+
+def _went_away(jobs_root, path: str, seen: list, told_now: object) -> bool:
+    """A job last seen live whose file is not there now, with the jobs folder itself still there:
+    a missing folder is a moved or cleared configuration, not a removed worker. One already read
+    gone and not yet told (the line did not fit) is read again until it is."""
+    identity = seen[2] if isinstance(seen[2], str) else ""
+    live = identity.startswith(workers.LIVE_IDENTITIES) \
+        or (identity == workers.GONE_IDENTITY and told_now != workers.GONE_IDENTITY)
+    return live and workers.job_gone(path) and os.path.isdir(jobs_root)
 
 
 def _unread_bytes(main: Path, cache: dict | None) -> int:
@@ -2039,19 +2185,16 @@ def _worker_stall(follower, check: _WorkerCheck, now: float, started: float,
         identity = f"working/{workers.WORKING}/"  # too soon for any other reading: a task ended
         check.table[short] = [check.table[short][0], check.table[short][1], identity]
         check.observed = [w for w in check.observed if w["short"] != short]
-        check.observed.append({
-            "short": short, "name": workers.name_of(data, short, check.names.get(short)),
-            "label": None, "class": workers.WORKING, "age": 0.0, "identity": identity,
-            "stdin": False})
+        check.observed.append(_stall_observation(
+            short, data, check, workers.WORKING, None, 0.0, identity, False))
         return
     if waiting is not None:
         identity = f"working/{workers.TOOL_WAIT}/{waiting['digest']}"
         check.table[short] = [check.table[short][0], check.table[short][1], identity]
         check.observed = [w for w in check.observed if w["short"] != short]
-        check.observed.append({
-            "short": short, "name": workers.name_of(data, short, check.names.get(short)),
-            "label": waiting["tool"], "class": workers.TOOL_WAIT,
-            "age": float(waiting["seconds"]), "identity": identity, "stdin": False})
+        check.observed.append(_stall_observation(
+            short, data, check, workers.TOOL_WAIT, waiting["tool"], float(waiting["seconds"]),
+            identity, False))
         return
     if not check.stall_any_size and _unread_bytes(main, cache) > _STALL_READ_BYTES:
         return  # run.sh kills a call at 3 s and nothing is saved: the watcher and `status` read it
@@ -2061,12 +2204,20 @@ def _worker_stall(follower, check: _WorkerCheck, now: float, started: float,
     identity = f"working/{workers.STALLED}/" if stall is not None else f"working/{workers.WORKING}/"
     check.table[short] = [check.table[short][0], check.table[short][1], identity]
     check.observed = [w for w in check.observed if w["short"] != short]
-    check.observed.append({
-        "short": short, "name": workers.name_of(data, short, check.names.get(short)),
-        "label": None,
-        "class": workers.STALLED if stall is not None else workers.WORKING,
-        "age": float(stall["idle_seconds"]) if stall is not None else 0.0, "identity": identity,
-        "stdin": bool(stall.get("waiting_on_stdin")) if stall is not None else False})
+    check.observed.append(_stall_observation(
+        short, data, check, workers.STALLED if stall is not None else workers.WORKING, None,
+        float(stall["idle_seconds"]) if stall is not None else 0.0, identity,
+        bool(stall.get("waiting_on_stdin")) if stall is not None else False))
+
+
+def _stall_observation(short: str, data: dict, check: _WorkerCheck, cls: str, label, age: float,
+                       identity: str, stdin: bool) -> dict:
+    """One worker as the stall read saw it, with its session id, which the worker events log
+    names it by once its job file is gone (4.14.8)."""
+    session_id = data.get("sessionId")
+    return {"short": short, "name": workers.name_of(data, short, check.names.get(short)),
+            "label": label, "class": cls, "age": age, "identity": identity, "stdin": stdin,
+            "session_id": session_id if isinstance(session_id, str) else None}
 
 
 def _command_key(command: dict) -> str:
@@ -2148,7 +2299,8 @@ def _resume_sentence(main_path: Path) -> str | None:
         return f"{live.ending_key(row['agent_id'], facts)}:end"  # the watch's own key
 
     rows = [row for row in snap["subagents"]
-            if row["state"] in ("running", "interrupted") and end_key(row) not in reported
+            if row["state"] in ("running", "unknown", "interrupted")
+            and end_key(row) not in reported
             and live.claim_delivery(main_path, end_key(row))]  # locked: one sentence per ending
     if not rows:
         return None
@@ -2162,7 +2314,7 @@ def _resume_sentence(main_path: Path) -> str | None:
         paths += count
         partial = partial or part
     partial = partial or len(rows) > 20
-    never = sum(1 for row in rows if row["state"] == "running")
+    never = sum(1 for row in rows if row["state"] in ("running", "unknown"))
     interrupted = len(rows) - never
     clauses = []
     if never:

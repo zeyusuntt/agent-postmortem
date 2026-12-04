@@ -5,6 +5,67 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0]
+
+0.6.0 tells you about five cases that 0.5.3 read as CLEAN: a background worker stopped by someone
+else, killed and restarted, or removed; a session stopped at its usage limit; and a message a worker
+sent you that never arrived. Refresh the plugin to get it: `claude plugin marketplace update
+agent-postmortem`, then `claude plugin update agent-postmortem@agent-postmortem`.
+
+### Added
+
+- The session that launched a worker is told, at its next tool call or by waking it when idle, when
+  the worker:
+  - was stopped before it finished, and no `claude stop` or `claude rm` this session ran after the
+    launch named it;
+  - died and was restarted by Claude Code. It is told once through the restart, also when only the
+    restart note in the worker's own transcript shows it. The worker may run its last tool call
+    again;
+  - is gone: its job file disappeared while the worker was still live;
+  - sent this session a message that never arrived: the send failed and no later send got through,
+    or it was accepted for another session with this session's name, or for an address this session
+    had before a restart. Told once per message. No message text is kept or printed; a target is
+    kept only as a one-way digest in the private state folder, and never printed.
+- `session_limit` (major): a session whose last message is Claude Code's usage-limit notice (session,
+  weekly or 5-hour) and nothing after it reads DEGRADED instead of CLEAN, with the limit and its reset
+  time. The 5-hour limit is also read for a failed Workflow attempt.
+- `session_restarted` (minor): `run` says how many times a session was restarted after its process
+  died, and how many tool calls it was in have no result and may have run again.
+- `send_undelivered`: a message a session sent that was queued for an offline session, or that failed
+  with no later send getting through, was not delivered. Major when it is the session's last send.
+  Sends to subagents do not count.
+- Issues: findings are grouped across runs by detector and a signature from that detector's own fixed
+  vocabulary (a cause, a marker, a kind of denial), so the grouping holds no free text from a run.
+  Each issue shows one example finding, titled as `run` titles it, at the same redaction level.
+  `scan` opens with the issues first seen in the last 7 days (at most 3), `scan --issues` lists them
+  all, and `scan --json` gains `new_issues` when one is new.
+- A private log of the worker states the plugin saw, kept after the job is gone: ids, state, class and
+  a permission's label only, for 30 days and about 5 MB, in `worker-events/events.jsonl` under the
+  state folder. `run` on a worker's session prints a HISTORY line, and `status` on the session that
+  launched it a HISTORY row for each worker with trouble in the last day.
+- `run` on a session that launched background workers adds one WORKERS line when one of them needs a
+  person now (blocked, waiting on a tool call, stalled or failed), with the oldest age and the
+  `status` command. The verdict and the JSON do not change.
+- `scan` says when a live session has a background command that has been silent: its row ends with
+  how many, and `scan --json` gains `silent_commands`.
+
+### Changed
+
+- A session that no live process holds is no longer read as live. `scan` stops calling it possibly
+  live, `run` stops calling it possibly running, and `status` shows its subagents as NO RETURN.
+- `scan` counts the sessions of others that have been blocked a long time in its header and says how
+  long the oldest has waited. It used to fold them into one line that was easy to miss.
+- `doctor` no longer compares a job whose session was resumed in a terminal, since that job file
+  stops changing. Any other kind of job is compared as before.
+- A count of one reads in the singular ("1 attempt", not "1 attempts").
+- The scan cache moves to schema 3 for the issue facts.
+
+### Known limits
+
+- A worker launched on another machine is not seen.
+- A job renamed after its launch and then removed by its new name is told as removed by someone
+  else.
+
 ## [0.5.3]
 
 0.5.3 tells you about a worker stuck on a tool call. A worker waiting on a dialog or a prompt a tool

@@ -34,6 +34,7 @@ from . import (
     detectors,
     disclosure,
     hooks_cli,
+    issues,
     live,
     observe,
     reader,
@@ -41,6 +42,7 @@ from . import (
     rescue,
     rules,
     severity,
+    stalls,
     state,
     status,
     statusline,
@@ -440,15 +442,23 @@ def _build_parser(tokens: list[str] | None = None) -> argparse.ArgumentParser:
         "--kind", choices=("workflow", "session"), default=None,
         help="Only include runs of this kind (default: both).",
     )
-    scan.add_argument(
+    scan_view = scan.add_mutually_exclusive_group()
+    scan_view.add_argument(
         "--all", action="store_true",
         help="Print one line per run, chronological, instead of the NEEDS ATTENTION triage list.",
+    )
+    scan_view.add_argument(
+        "--issues", action="store_true",
+        help=(
+            "Print the findings grouped across runs by detector and cause, new ones first, with "
+            "first seen, runs, the last 7 days and one example each (at most --limit)."
+        ),
     )
     scan.add_argument(
         "--limit", type=int, default=10, metavar="N",
         help=(
-            "Show at most N rows in each of the NEEDS ATTENTION and LIVE NOW lists "
-            "(default: 10; ignored with --all)."
+            "Show at most N rows in each of the NEEDS ATTENTION and LIVE NOW lists, or N issues "
+            "with --issues (default: 10; ignored with --all)."
         ),
     )
     scan.add_argument(
@@ -1367,15 +1377,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
             end="",
         )
     else:
+        history_line = _history_line(run, _level_of(args) in ("local", "raw"))
         print(
             _render_guarded(
                 level=_level_of(args), identities=identities, repo_root=repo_root,
                 command="run",
-                render=lambda r: report.render_run_text(
+                render=lambda r: _with_line_after_header(report.render_run_text(
                     run, findings, r, observation,
                     verbose=args.verbose, evidence=args.evidence,
                     silenced_detectors=cfg.detectors_off,
-                ),
+                ), "\n".join(line for line in (
+                    _workers_now_line(run),
+                    # a permission label from --local can hold an account name (5.1)
+                    r(history_line) if history_line and r.level == "local" else history_line,
+                ) if line) or None),
             ),
             end="",
         )
@@ -1388,6 +1403,81 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if run.status == "INCOMPLETE":
         return 4
     return 0
+
+
+_NEEDS_A_PERSON = (("blocked", "blocked"), ("waiting", "waiting on a tool call"),
+                   ("stalled", "stalled"), ("failed", "failed"))
+
+
+def _workers_now_line(run: Run) -> str | None:
+    """docs/DESIGN.md 4.8 (field test 2026-11-18: `run` on a tower whose worker sat 4 days on a
+    permission prompt said CLEAN and nothing else): the background sessions this session launched
+    that need a person now, by the same rows as `status`'s BACKGROUND, or None. Read from the live
+    store's facts and the rest of the main transcript, at most 16 MB of it; nothing is written."""
+    if run.kind != "session" or run.path is None:
+        return None
+    main_path = Path(run.path)
+    try:
+        info = main_path.stat()
+        follower = live.SessionFollower(main_path, caller_session=None)
+        status._restore(follower, state.read_cache(state.live_store_path()))
+        tail = follower.main_tail
+        replaced = (tail.inode is not None and info.st_ino != tail.inode) \
+            or info.st_size < tail.offset
+        if info.st_size - (0 if replaced else tail.offset) > status._SCAN_READ_BYTES:
+            return None
+        # a moved fork boundary is read again from line 1 (status.silent_commands' own guard)
+        if follower._fork_boundary() != follower._facts_fork_line \
+                and info.st_size > status._SCAN_READ_BYTES:
+            return None
+        follower.read_main()
+    except (OSError, ValueError):
+        return None
+    launched = {short: launch for short, launch in follower.main.workers.items()
+                if isinstance(launch, dict)}
+    if not launched:
+        return None
+    # its own workers only, so every stall can be read: at most WORKERS_KEPT job files
+    rows = status._background(follower.jobs_root, main_path.parent.parent, time.time(),
+                              max_reads=None, mine=launched, only=set(launched))["sessions"]
+    mine = [row for row in rows if row.get("mine")]
+    parts, ages = [], []
+    for state_word, words in _NEEDS_A_PERSON:
+        found = [row for row in mine if row.get("state") == state_word]
+        if found:
+            verb = ("is" if len(found) == 1 else "are") if not parts else ""
+            parts.append(" ".join(part for part in (str(len(found)), verb, words) if part))
+            ages += [float(row.get("age_seconds") or 0) for row in found]
+    if not parts:
+        return None
+    count = len(launched)
+    oldest = status._age(max(ages))
+    age = f"for {oldest}" if len(ages) == 1 else f"the oldest for {oldest}"
+    return (f"WORKERS  this session launched {count} background "
+            f"session{'' if count == 1 else 's'}; {', '.join(parts)} now, {age}: "
+            f"agent-postmortem status {live.session_public_id(main_path)}")
+
+
+def _history_line(run: Run, labels: bool) -> str | None:
+    """docs/DESIGN.md 4.14.8: what a background session went through, from the worker events log
+    the plugin of the session that launched it keeps, or None; a permission's label from
+    `--local`, as `status` shows it."""
+    if run.kind != "session" or run.path is None:
+        return None
+    from . import events
+
+    text = events.words(events.intervals(events.read(session=Path(run.path).stem)),
+                        labels=labels)
+    return f"HISTORY  as a background session: {text}; seen by the plugin" if text else None
+
+
+def _with_line_after_header(text: str, line: str | None) -> str:
+    """The report with one line after its two header lines (4.7 rule: the first ten lines carry
+    the verdict and the number a reader would repeat)."""
+    if not line:
+        return text
+    lines = text.split("\n")
+    return "\n".join([*lines[:2], line, *lines[2:]])
 
 
 def _resolve_run_or_exit(
@@ -1608,13 +1698,20 @@ def _attention_sessions(root: Path, now_ts: float, kind: str | None,
 
 
 def _fold_blocked(blocked: list[dict], candidates: list[dict], live_now: list[dict],
-                  row_ids: set[str], level: str) -> tuple[int, int]:
+                  row_ids: set[str], level: str) -> tuple[int, int, float | None]:
     """Each blocked or failed background session in NEEDS ATTENTION, the caller's own first, then
     the rest after the stalled ones, replacing that session's own candidate (whose reason it keeps
-    after "also:") and its LIVE NOW entry. Another session's older than 3 days is only counted.
-    Returns (how many are no scanned run, for the header's run count; how many were counted)."""
+    after "also:") and its LIVE NOW entry. Another session's older than 3 days is only counted,
+    in the header too (field test 2026-11-18: "0 of 190 runs" over workers blocked 4 days).
+    Returns (how many are no scanned run, for the header's run count; how many were counted; the
+    oldest of those, in seconds)."""
     named = level in ("local", "raw")
-    older = sum(1 for entry in blocked if status._old_blocked(entry))
+    old = [entry for entry in blocked if status._old_blocked(entry)]
+    # one that is a candidate already has its row; counted again it reads "2 of 1 runs"
+    listed = {candidate["run"].run_id for candidate in candidates}
+    older = sum(1 for entry in old if entry["session"] not in listed)
+    oldest = max((float(entry.get("age_seconds") or 0) for entry in old
+                  if entry["session"] not in listed), default=None)
     shown = [entry for entry in blocked if not status._old_blocked(entry)]
     for entry in shown:
         public = entry["session"]
@@ -1636,16 +1733,39 @@ def _fold_blocked(blocked: list[dict], candidates: list[dict], live_now: list[di
             "mark": "dispatched by this session" if entry.get("mine") else None,
             "sort_key": (-2 if entry.get("mine") else -1, 1, 0, 0, -age, 0.0),
         })
-    return sum(1 for entry in shown if entry["session"] not in row_ids), older
+    return sum(1 for entry in blocked if entry["session"] not in row_ids), older, oldest
 
 
-def _stall_reason(stall: dict) -> str:
+def _silent_words(stall: dict) -> str:
+    """`<k> background command(s) silent <q>[, waiting on stdin]`, for STALLED and LIVE NOW."""
     count = stall.get("commands", 1)
     what = f"{count} {_plural_word(count, 'background command')} silent"
     if stall.get("silent_seconds") is not None:
         what += f" {status._age(stall['silent_seconds'])}"
     if stall.get("waiting_on_stdin"):
         what += ", waiting on stdin"
+    return what
+
+
+def _fold_silent(silent: dict[str, dict], candidates: list[dict], live_now: list[dict]) -> None:
+    """docs/DESIGN.md 4.7: a possibly-live session with a silent background command says so,
+    as its own hook has told it: a LIVE NOW row after its verdict, with `status` as its next
+    command, and a candidate (BLOCKED included) at the end of its reason, its next command kept.
+    Neither moves: an interactive session's server is silent by design, and the session is in
+    use. A STALLED row already says it."""
+    for entry in live_now:
+        found = silent.get(entry["run"].run_id)
+        if found is not None:
+            entry["silent"] = _silent_words(found)
+            entry["command"] = f"agent-postmortem status {entry['run'].run_id}"
+    for candidate in candidates:
+        found = silent.get(candidate["run"].run_id)
+        if found is not None and candidate.get("verdict") != "STALLED":
+            candidate["reason"] = f"{candidate['reason']}; {_silent_words(found)}"
+
+
+def _stall_reason(stall: dict) -> str:
+    what = _silent_words(stall)
     # only a command's own files are seen, and it may end yet
     return what + ("; nothing will wake it" if stall.get("waiting_on_stdin")
                    else "; may be hung or writing elsewhere, and only its end would wake it")
@@ -1682,7 +1802,9 @@ def _fold_stalled(stalled: list[dict], candidates: list[dict], live_now: list[di
 
 
 def _scan_payload(rows: list[dict], totals: dict, redactor: Redactor,
-                  stalled: list[dict] | None = None, blocked: list[dict] | None = None) -> dict:
+                  stalled: list[dict] | None = None, blocked: list[dict] | None = None,
+                  silent: dict[str, dict] | None = None,
+                  new_issues: list[dict] | None = None) -> dict:
     """docs/DESIGN.md 5.3b `scan --json`: every field structurally redacted as
     before, except `project`, which is the identity form of 4.13.5 (the alias
     at share, the directory name at local and raw)."""
@@ -1711,6 +1833,16 @@ def _scan_payload(rows: list[dict], totals: dict, redactor: Redactor,
              "next_command": f"agent-postmortem status {entry['session']}"}
             for entry in stalled
         ]
+    if silent:
+        # possibly-live sessions with a silent background command, present only then, as
+        # `stalled`; in row order
+        payload["silent_commands"] = [
+            {"session": row["run_id"],
+             **{key: silent[row["run_id"]].get(key)
+                for key in ("commands", "waiting_on_stdin", "silent_seconds")},
+             "next_command": f"agent-postmortem status {row['run_id']}"}
+            for row in rows if row["run_id"] in silent
+        ]
     if blocked:
         # present only then, as `stalled` above; ids from --local
         named = redactor.level in ("local", "raw")
@@ -1722,6 +1854,9 @@ def _scan_payload(rows: list[dict], totals: dict, redactor: Redactor,
                 else {"next_command": "agent-postmortem status --local"})}
             for entry in blocked
         ]
+    if new_issues:
+        # docs/DESIGN.md 4.15.4: present only when an issue is new, as `stalled`
+        payload["new_issues"] = issues.json_entries(new_issues, redactor)
     return payload
 
 
@@ -1920,7 +2055,7 @@ class _ScanProgress:
 
 # --- the scan run cache (docs/DESIGN.md 4.14.9 item 3) ------------------------
 
-_SCAN_CACHE_SCHEMA = 2  # 2 (0.4): facts carry rule ids
+_SCAN_CACHE_SCHEMA = 3  # 2 (0.4): facts carry rule ids; 3 (0.6): and issue facts (4.15.7)
 
 
 def _iso_dt(value: object) -> datetime | None:
@@ -2204,6 +2339,8 @@ def _scan_facts(run: Run, findings: list[Finding], shown: list[Finding]) -> dict
         "findings_per_detector": per_detector,
         # every finding's rule ids, shown or silenced, which is what `rules propose` counts
         "rule_ids": [list(finding.rule_ids) for finding in findings],
+        # docs/DESIGN.md 4.15.7: the shown findings by issue key, dated, with one example each
+        "issues": issues.run_issue_facts(run, shown),
         "skipped_lines": run.skipped_lines, "skipped_files": run.skipped_files,
     }
 
@@ -2224,7 +2361,7 @@ def _caller_mark(ref: reader.RunRef) -> str | None:
 
 
 def _scan_entry(facts: dict, now: datetime, newest_mtime: float | None,
-                ref: reader.RunRef) -> dict:
+                ref: reader.RunRef, live_ids=stalls._UNSET) -> dict:
     """The row, NEEDS ATTENTION candidate and LIVE NOW entry of one run, from its facts and the
     clock; the one path both a freshly analyzed run and a cached one take (4.14.9)."""
     lifecycle = facts["lifecycle"]
@@ -2236,6 +2373,8 @@ def _scan_entry(facts: dict, now: datetime, newest_mtime: float | None,
         ),
     )
     live = report.is_possibly_live(run_like, newest_mtime, now, hooks_cli._UNKNOWN_QUIET_SECONDS)
+    if live and ref.kind == "session" and stalls.session_ended(ref.path, live_ids):
+        live = False  # no live process holds it: stopped, removed or exited (4.7)
     age = report.scan_age_string(run_like, now, live)
     attention = report.attention_candidate_from(
         facts["verdict_bare"], run_like, facts["risk_paths"], now,
@@ -2392,6 +2531,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     candidates: list[dict] = []
     # docs/DESIGN.md 4.7 (FB2): possibly-live runs that are not candidates, for LIVE NOW.
     live_now: list[dict] = []
+    # the transcript of each possibly-live session, for its silent background commands
+    live_sessions: dict[str, Path] = {}
+    # docs/DESIGN.md 4.15: each kept run's issue facts, and the earliest start among them
+    issue_facts: list[tuple[str, list[dict]]] = []
+    logs_from: datetime | None = None
 
     if since_date is not None and _SINCE_MTIME_PREFILTER:
         run_refs = [ref for ref in run_refs if not _written_before_since(ref, since_date)]
@@ -2401,6 +2545,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     cache_meta = _scan_cache_meta(cfg)
     cache_runs = _read_scan_cache(cache_meta) if use_cache and not args.no_cache else {}
     cache_updates: dict[str, dict] = {}
+    live_ids_by_root: dict[Path, object] = {}  # the sessions live processes hold, read once
 
     for index, ref in enumerate(run_refs, 1):
         progress.step(index)
@@ -2426,7 +2571,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             max((entry[3] for entry in key["files"]), default=None) / 1e9
             if key is not None and key["files"] else _ref_newest_mtime(ref)
         )
-        entry = _scan_entry(facts, now, newest_mtime, ref)
+        live_ids = stalls._UNSET
+        if ref.kind == "session":
+            sessions_root = stalls.default_sessions_root(ref.path)
+            if sessions_root not in live_ids_by_root:
+                live_ids_by_root[sessions_root] = stalls.live_session_ids(sessions_root)
+            live_ids = live_ids_by_root[sessions_root]
+        entry = _scan_entry(facts, now, newest_mtime, ref, live_ids)
 
         # release review of 0.3.0: rows follow the instant a run started (in UTC, whatever offset
         # its timestamps were written with), oldest first, with an undated run before every dated
@@ -2435,6 +2586,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             (1, report._aware(started).timestamp()) if started else (0, 0.0)
         )
         rows.append(entry["row"])
+        issue_facts.append((facts["run_id"], facts.get("issues") or []))
+        if started is not None and (logs_from is None or report._aware(started) < logs_from):
+            logs_from = report._aware(started)
+        if entry["row"]["possibly_live"] and ref.kind == "session":
+            live_sessions[facts["run_id"]] = ref.path
         if entry["candidate"] is not None:
             candidates.append(entry["candidate"])
         elif entry["live"] is not None:
@@ -2466,6 +2622,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     attention = _attention_sessions(root, now.timestamp(), args.kind, here_caller)
     stalled = [entry for entry in attention if entry.get("state") == "stalled"]
     blocked = [entry for entry in attention if entry.get("state") != "stalled"]
+    # a live session's command the per-call hook calls silent (the 2026-11-10 report: the hook
+    # told it, and scan read CLEAN); `--all` is the plain list and shows none
+    silent = {} if args.issues or (args.all and not args.json) else \
+        status.silent_commands(live_sessions, now.timestamp())  # --issues prints no LIVE NOW
     if not rows and not attention:
         kind = "scan_here_no_match" if args.here else "no_runs"
         print(
@@ -2482,14 +2642,35 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
     order = sorted(range(len(rows)), key=lambda i: (started_at_by_row[i], rows[i]["run_id"]))
     rows = [rows[i] for i in order]
+    issue_view = issues.build(issue_facts, now, logs_from)
 
-    if args.json:
+    if args.issues:
+        if args.json:
+            print(
+                _json_guarded(
+                    level=_level_of(args), identities=[], repo_root=None, command="scan",
+                    build=lambda r: issues.json_document(issue_view, r),
+                ),
+                end="",
+            )
+        else:
+            print(
+                _render_guarded(
+                    level=_level_of(args), identities=[], repo_root=None, command="scan",
+                    render=lambda r: issues.render_text(issue_view, len(rows), r, now, args.limit),
+                ),
+                end="",
+            )
+    elif args.json:
         print(
             _json_guarded(
                 level=_level_of(args),
                 identities=report.collect_project_identities(row["project"] for row in rows),
                 repo_root=None, command="scan",
-                build=lambda r: _scan_payload(rows, totals, r, stalled, blocked),
+                build=lambda r: _scan_payload(
+                    rows, totals, r, stalled, blocked, silent,
+                    [issue for issue in issue_view["issues"] if issue["new"]],
+                ),
             ),
             end="",
         )
@@ -2510,16 +2691,24 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     else:
         row_ids = {row["run_id"] for row in rows}
         extra_runs = _fold_stalled(stalled, candidates, live_now, row_ids)
-        more_runs, older_blocked = _fold_blocked(blocked, candidates, live_now, row_ids,
-                                                 _level_of(args))
+        more_runs, older_blocked, oldest_blocked = _fold_blocked(
+            blocked, candidates, live_now, row_ids, _level_of(args))
+        _fold_silent(silent, candidates, live_now)  # on the rows those two left
         extra_runs += more_runs
         candidates.sort(key=lambda candidate: candidate["sort_key"])
         shown_candidates = candidates[: args.limit]
         live_now.sort(key=lambda entry: entry["sort_key"], reverse=True)
+
+        def with_issues(triage: str, r: Redactor) -> str:
+            # docs/DESIGN.md 4.15.4: the issue group opens the view; rendered after the triage
+            # text, which starts a fresh pseudonym map, so the two share one
+            lines = issues.scan_lines(issue_view, r, now)
+            return "".join(line + "\n" for line in lines) + triage
+
         print(
             _render_guarded(
                 level=_level_of(args), identities=[], repo_root=None, command="scan",
-                render=lambda r: report.render_scan_triage_text(
+                render=lambda r: with_issues(report.render_scan_triage_text(
                     shown_candidates, len(candidates), len(rows) + extra_runs, totals_7d,
                     totals, r,
                     silenced_detectors=cfg.detectors_off,
@@ -2527,8 +2716,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     both_kinds=args.kind is None,
                     all_label=f"SINCE {args.since}" if since_date is not None else "ALL TIME",
                     older_blocked=older_blocked,
+                    oldest_blocked=None if oldest_blocked is None else status._age(oldest_blocked),
                     read_in_part=sum(1 for row in rows if "(INCOMPLETE)" in row["verdict"]),
-                ),
+                ), r),
             ),
             end="",
         )

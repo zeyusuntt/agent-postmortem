@@ -1,0 +1,2 @@
+{"type": "user", "timestamp": "2026-09-26T09:00:00.000Z", "sessionId": "00000000-0000-4000-8000-000000000000", "cwd": "/tmp/synthetic-project", "message": {"role": "user", "content": "Synthetic prompt: inspect the sample."}}
+{"type": "assistant", "timestamp": "2026-09-26T09:00:00.000Z", "sessionId": "00000000-0000-4000-8000-000000000000", "cwd": "/tmp/synthetic-project", "message": {"role": "assistant", "content": "You've hit your 5-hour limit · resets 12:10am"}}

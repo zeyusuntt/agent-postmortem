@@ -40,6 +40,7 @@ src/agent_postmortem/
   rules.py        suggested-rule templates keyed by detector id
   state.py        locked, versioned state store
   trend.py        weekly and before/after aggregation
+  issues.py       the issue view: findings grouped across runs (DESIGN.md 4.15)
   hooks_cli.py    `hook` subcommands for the Claude Code plugin
   demo/           one canonical synthetic run shipped in the wheel
   hooks/          model_allocation_guard.mjs template

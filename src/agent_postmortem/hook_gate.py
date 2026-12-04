@@ -163,7 +163,10 @@ def _worker_changes(main_path: str, gate: dict | None) -> tuple[bool, dict | Non
     if not isinstance(table, dict) or not table:
         return False, None
     jobs_root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(main_path))), "jobs")
-    changed = False
+    sessions = gate.get("worker_sessions") if gate else None
+    # a gate from before 0.6.0 holds no worker's session: its full check starts the send cursors
+    changed = not isinstance(sessions, dict)
+    sessions = sessions if isinstance(sessions, dict) else {}
     parsed = 0
     fresh: dict = {}
     rows = [(short, known) for short, known in table.items()
@@ -175,8 +178,14 @@ def _worker_changes(main_path: str, gate: dict | None) -> tuple[bool, dict | Non
             continue
         path = workers.job_file(jobs_root, short)
         signature = workers.job_signature(path)
+        if signature is None and isinstance(known[2], str) \
+                and known[2].startswith(workers.LIVE_IDENTITIES) and workers.job_gone(path) \
+                and os.path.isdir(jobs_root):
+            changed = True  # removed while it was live: the full check tells it once
+            fresh[short] = known
+            continue
         if signature is None or signature == known[:2]:
-            fresh[short] = known  # a stat that failed once ends nothing; a removed job says nothing
+            fresh[short] = known  # a stat that failed once ends nothing
             continue
         if parsed >= workers.PARSES_PER_CALL:
             changed = True
@@ -188,7 +197,8 @@ def _worker_changes(main_path: str, gate: dict | None) -> tuple[bool, dict | Non
             # tried at this signature: read again when the file changes, its place given up, so
             # a job that cannot be read cannot take the limit from the others
             fresh[short] = [*signature, known[2]]
-        elif workers.identity(data) == known[2]:
+        elif workers.identity(data) == known[2] \
+                and data.get("sessionId") == sessions.get(short):
             fresh[short] = [*signature, known[2]]
         else:
             changed = True
@@ -248,6 +258,9 @@ def run(command: str) -> int:
         checked = getattr(deliver, "workers", None)
         if isinstance(checked, dict) and checked:
             written["workers"] = checked
+        sessions = getattr(deliver, "worker_sessions", None)
+        if isinstance(sessions, dict):
+            written["worker_sessions"] = sessions
         turn = getattr(deliver, "stall_turn", None)
         if isinstance(turn, int) and turn:
             written["stall_turn"] = turn

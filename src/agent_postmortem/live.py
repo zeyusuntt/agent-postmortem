@@ -375,7 +375,7 @@ def launch_end(block: dict, result: object) -> tuple[str, str | None] | None:
 
 _ERROR_PREFIXES = tuple(
     marker for group in (markers.API_ERROR, markers.MACHINE_SLEEP, markers.USAGE_LIMIT_SESSION,
-                         markers.USAGE_LIMIT_WEEKLY) for marker in group
+                         markers.USAGE_LIMIT_WEEKLY, markers.USAGE_LIMIT_5H) for marker in group
 ) + ("API Error",)
 
 
@@ -481,6 +481,9 @@ class MainFacts:
     # and the task ids of its Monitors, which Claude Code can list as shell tasks
     workers: dict[str, dict] = field(default_factory=dict)
     monitors: dict[str, float] = field(default_factory=dict)
+    # what this session's own `claude stop` and `claude rm` named (a short id or a name), with when:
+    # a worker it stopped itself is not told as stopped (4.14.5)
+    worker_stops: dict[str, float | None] = field(default_factory=dict)
     # when this session last ran `status`, `scan`, `run` or `watch` of this tool (for the
     # reminder at Stop)
     status_ran: float | None = None
@@ -707,7 +710,8 @@ class MainFacts:
                 "pending_bash": self.pending_bash, "turn_end": self.turn_end,
                 "activity": self.activity, "wake_until": self.wake_until, "crons": self.crons,
                 "pending_wakes": self.pending_wakes, "workers": self.workers,
-                "monitors": self.monitors, "status_ran": self.status_ran,
+                "monitors": self.monitors, "worker_stops": self.worker_stops,
+                "status_ran": self.status_ran,
                 "pending_looks": self.pending_looks,
                 "unlinked_launches": self.unlinked_launches}
 
@@ -718,7 +722,7 @@ class MainFacts:
             return facts
         for name in ("launches", "agents", "notices", "workflows", "workflow_tasks", "shells",
                      "early_ends", "pending_bash", "pending_wakes", "crons", "workers",
-                     "monitors", "pending_looks"):
+                     "monitors", "pending_looks", "worker_stops"):
             value = data.get(name)
             if isinstance(value, dict):
                 setattr(facts, name, {k: v for k, v in value.items() if isinstance(k, str)})
@@ -766,6 +770,11 @@ class MainFacts:
         launches = workers.count_launches(command)
         if launches:
             call["launch"] = launches
+        for target in workers.stop_targets(command):
+            self.worker_stops.pop(target, None)  # the newest last, so the oldest leaves first
+            self.worker_stops[target] = ts
+        while len(self.worker_stops) > workers.WORKERS_KEPT:
+            del self.worker_stops[next(iter(self.worker_stops))]
         out_before = sum(1 for held in self.pending_bash.values()
                          if isinstance(held, dict) and held.get("launch"))
         self._keep(self.pending_bash, tool_id, call)
@@ -1315,11 +1324,8 @@ def default_jobs_root(main_path: Path | None = None) -> Path:
 
 
 def _read_job_state(job_dir: Path) -> tuple[str | None, str | None]:
-    try:
-        data = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None, None
-    if not isinstance(data, dict):
+    data = workers.read_job(str(job_dir / "state.json"))  # regular files only: a pipe never answers
+    if data is None:
         return None, None
     state_word = workers.effective_state(data)  # `tempo` is the live one
     session_id = data.get("sessionId")
@@ -1972,6 +1978,9 @@ def delivered_keys(main_path: Path, store_path: Path | None = None) -> set[str]:
                         session_key(main_path))
 
 
+SCRATCH = "_unsaved"  # the key claim_deliveries sets on the record it cannot save
+
+
 def claim_deliveries(main_path: Path, keys: list[str], store_path: Path | None = None, *,
                      then=None, unclaim=None, strict: bool = False, before=None,
                      after=None) -> tuple[list[str], object]:
@@ -2010,7 +2019,8 @@ def claim_deliveries(main_path: Path, keys: list[str], store_path: Path | None =
     except state.StateError:
         if strict:
             return [], None
-        scratch: dict = {}
+        # marked, so a caller can tell the record that is never saved from the real one
+        scratch: dict = {SCRATCH: True}
         if before is not None:
             before(scratch)
         result = then(list(keys)) if then is not None else None

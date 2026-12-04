@@ -1336,3 +1336,61 @@ def test_a_real_cli_beside_an_unrelated_hooks_folder_counts(tmp_path, capsys, mo
     monkeypatch.setenv("PATH", f"{os.environ['PATH']}{os.pathsep}{project / 'bin'}")
     code, out, _err = _run(m, tmp_path, capsys, monkeypatch, hook_cli_checked=True)
     assert "hooks cli" not in out, out
+
+
+# --- a job left behind by a session resumed in a terminal -------------------------------------------
+
+
+def _session_file(tmp_path, session_id: str, kind: str) -> None:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(exist_ok=True)
+    (sessions / f"{session_id[:8]}.json").write_text(json.dumps(
+        {"sessionId": session_id, "pid": os.getpid(), "kind": kind}))
+
+
+def test_a_job_whose_session_was_resumed_in_a_terminal_is_not_compared(tmp_path, capsys, monkeypatch):
+    """Its job file stopped changing when the daemon let go of it, with `tempo` frozen, so it says
+    nothing about the format. Seen after a real restart: `state: blocked, tempo: active`, 7 hours old."""
+    m = _with_worker(tmp_path, monkeypatch, capsys, state="blocked", tempo="active",
+                     sessionId=FAKE_UUID)
+    _session_file(tmp_path, FAKE_UUID, "interactive")
+    _native(tmp_path, monkeypatch, [_row_of(SHORT, "blocked")])
+    _code, out, _err = _run(m, tmp_path, capsys, monkeypatch, native=True)
+    assert " WARN " not in out and "no background session to compare" in out, out
+
+
+def test_the_same_reading_of_a_live_background_session_stays_a_warning(tmp_path, capsys, monkeypatch):
+    m = _with_worker(tmp_path, monkeypatch, capsys, state="blocked", tempo="active",
+                     sessionId=FAKE_UUID)
+    _session_file(tmp_path, FAKE_UUID, "bg")
+    _native(tmp_path, monkeypatch, [_row_of(SHORT, "blocked")])
+    _code, out, _err = _run(m, tmp_path, capsys, monkeypatch, native=True)
+    assert " WARN " in out and "job files may have changed" in out, out
+
+
+def test_the_same_reading_with_no_live_session_stays_a_warning(tmp_path, capsys, monkeypatch):
+    m = _with_worker(tmp_path, monkeypatch, capsys, state="blocked", tempo="active",
+                     sessionId=FAKE_UUID)
+    _native(tmp_path, monkeypatch, [_row_of(SHORT, "blocked")])
+    _code, out, _err = _run(m, tmp_path, capsys, monkeypatch, native=True)
+    assert " WARN " in out, out
+
+
+@pytest.mark.parametrize("session_id", [["x"], {"a": 1}, None, 7])
+def test_a_session_id_that_is_not_text_is_compared_as_usual(tmp_path, capsys, monkeypatch, session_id):
+    m = _with_worker(tmp_path, monkeypatch, capsys, state="blocked", tempo="active",
+                     sessionId=session_id)
+    _native(tmp_path, monkeypatch, [_row_of(SHORT, "blocked")])
+    code, out, _err = _run(m, tmp_path, capsys, monkeypatch, native=True)
+    assert code == 0 and " WARN " in out, out
+
+
+@pytest.mark.parametrize("kind", ["background", "print", "", None, 7])
+def test_a_session_of_any_other_kind_is_compared_as_usual(tmp_path, capsys, monkeypatch, kind):
+    """Only a kind this reads as a person's terminal says the daemon let go of the job."""
+    m = _with_worker(tmp_path, monkeypatch, capsys, state="blocked", tempo="active",
+                     sessionId=FAKE_UUID)
+    _session_file(tmp_path, FAKE_UUID, kind)
+    _native(tmp_path, monkeypatch, [_row_of(SHORT, "blocked")])
+    _code, out, _err = _run(m, tmp_path, capsys, monkeypatch, native=True)
+    assert " WARN " in out and "job files may have changed" in out, out

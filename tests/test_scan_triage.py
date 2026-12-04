@@ -538,7 +538,9 @@ def test_default_output_fits_25_lines_with_12_runs_and_limit_flag_caps_rows(tmp_
     assert code == 3, captured.err
     lines = captured.out.splitlines()
     # N5b: 10 failed workflows, their 10 parent sessions, and 2 clean sessions.
-    assert "NEEDS ATTENTION (10 of 22 runs)" in lines[0]
+    # docs/DESIGN.md 4.15.4: fresh fixtures have under 7 days of logs, so one ISSUES line opens
+    assert lines[0].startswith("ISSUES  ")
+    assert "NEEDS ATTENTION (10 of 22 runs)" in lines[1]
     assert len(lines) <= 25, f"default scan output was {len(lines)} lines:\n{captured.out}"
 
     code = main(["scan", "--root", str(root), "--limit", "3"])
@@ -546,7 +548,7 @@ def test_default_output_fits_25_lines_with_12_runs_and_limit_flag_caps_rows(tmp_
     assert code == 3, captured.err
     lines = captured.out.splitlines()
     # FB2: a truncated list says so in its own header.
-    assert lines[0] == "NEEDS ATTENTION (10 of 22 runs; showing 3, use --limit N or --all for more)"
+    assert lines[1] == "NEEDS ATTENTION (10 of 22 runs; showing 3, use --limit N or --all for more)"
     shown_ids = [
         line.strip().split("  ", 1)[0] for line in lines if line.strip().startswith("wf_")
     ]
@@ -604,7 +606,7 @@ def test_all_flag_output_is_the_old_one_row_per_run_list(tmp_path, monkeypatch, 
     )
     workflow_row = (
         f"wf_00000000-820  {workflow_date}  -home-user-scan-all-wf  workflow  "
-        f"1 agents  1 attempts  FAILED  workflow_failed\n"
+        f"1 agent  1 attempt  FAILED  workflow_failed\n"
     )
     # N5b: the workflow's parent transcript is a session run of its own; its
     # first event is two hours before the failure notification.
@@ -622,7 +624,7 @@ def test_all_flag_output_is_the_old_one_row_per_run_list(tmp_path, monkeypatch, 
     expected = (
         "".join(row for _, _, row in ordered)
         + "\n"
-        "1 workflow runs, 0 with retries, 1 attempts, 0.0h wasted\n"
+        "1 workflow run, 0 with retries, 1 attempt, 0.0h wasted\n"
         "2 session runs, 0 subagents, 0 interrupted\n"
         "findings per detector (one finding can cover several events):\n"
         "  wasted_time: 3\n"

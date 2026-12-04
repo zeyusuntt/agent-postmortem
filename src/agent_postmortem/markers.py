@@ -162,8 +162,34 @@ USAGE_LIMIT_SESSION = ("You've hit your session limit · resets ",)
 # (agent-af100000000000002.jsonl, last line).
 USAGE_LIMIT_WEEKLY = ("You've hit your weekly limit · resets ",)
 
+# Runtime terminal limit message, with the same final-assistant provenance.
+USAGE_LIMIT_5H = ("You've hit your 5-hour limit · resets ",)
+
+# The meta user entry Claude Code writes into a background session's transcript when it restarts
+# the session after its process died (2.1.328, a SIGKILLed worker restarted by the daemon, about
+# 14 s after the kill): "Continue from where you left off. Note: this session was automatically
+# restarted after its process exited unexpectedly; the user has not sent a new message since the
+# restart. ..." Carried by tests/fixtures/runs/session_restarted (line 3).
+SESSION_RESTARTED = ("Continue from where you left off. Note: this session was automatically "
+                     "restarted after its process exited unexpectedly",)
+
+# The closing clause of a SendMessage result that Claude Code accepted (`success` true) for a
+# session that is offline, and queued: `"\u201c<summary>\u201d \u2192 <name> (a Claude session on
+# another machine, over Remote Control; ...; it is offline right now \u2014 delivery is queued until
+# that machine reconnects)"` (2.1.328, measured 2026-11-19: none of 8 such sends reached the
+# session they were meant for, while all 11 sends that said only "delivery is not confirmed"
+# did). Read only as the end of the result's `message`, since the summary before it is the
+# agent's own words. Fixture: send_undelivered_offline; tests/test_worker_sends.py.
+SEND_OFFLINE_TAIL = ("it is offline right now \u2014 delivery is queued until that machine "
+                     "reconnects)")
+
+
+def send_queued_offline(message: object) -> bool:
+    """A SendMessage result's `message` says Claude Code queued it for an offline session."""
+    return isinstance(message, str) and message.rstrip().endswith(SEND_OFFLINE_TAIL)
+
 # A workflow attempt's last transcript entry stating the machine slept
-# mid-request, appended by the runtime the same way the two usage-limit
+# mid-request, appended by the runtime the same way the three usage-limit
 # markers above are. Observed as "API Error: Your computer went to sleep" on
 # Claude Code 2.1.251 to 2.1.280, 4 of 21 real `failed` events. Carried by
 # tests/fixtures/runs/attempt_failed_causes (agent-af100000000000003.jsonl,
@@ -267,7 +293,7 @@ SHAPE_ASSISTANT_CODEX_ATTEMPT = "assistant_codex_attempt"  # an assistant
 SHAPE_TOOL_RESULT_ERROR = "tool_result_error"  # a tool_result block with is_error true,
 # whatever tool it is paired to (G7)
 SHAPE_FINAL_ASSISTANT_ENTRY = "final_assistant_entry"  # the attempt's own
-# last transcript entry, only when that entry is an assistant entry
+# last user or assistant transcript entry, only when it is an assistant entry
 
 
 def _lines(text: str) -> tuple[str, str]:
@@ -493,6 +519,20 @@ REGISTRY: dict[str, MarkerSpec] = {
             shapes=(SHAPE_FINAL_ASSISTANT_ENTRY,),
             fragments=USAGE_LIMIT_WEEKLY,
             predicate=_make_startswith_predicate(USAGE_LIMIT_WEEKLY[0]),
+        ),
+        MarkerSpec(
+            id="usage_limit_5h",
+            producer="runtime_assistant",
+            shapes=(SHAPE_FINAL_ASSISTANT_ENTRY,),
+            fragments=USAGE_LIMIT_5H,
+            predicate=_make_startswith_predicate(USAGE_LIMIT_5H[0]),
+        ),
+        MarkerSpec(
+            id="session_restarted",
+            producer="harness_user",
+            shapes=(SHAPE_USER_ENTRY,),
+            fragments=SESSION_RESTARTED,
+            predicate=_make_startswith_predicate(SESSION_RESTARTED[0]),
         ),
         MarkerSpec(
             id="machine_sleep",

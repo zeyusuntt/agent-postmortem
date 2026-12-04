@@ -178,14 +178,14 @@ _ALLOWED_SINK_CALLS = {
         "(docs/DESIGN.md 4.9, N5c-1); a read-only PATH lookup, writes nothing",
     # GC-1b: the session sniffers, _fork_scan (docs/DESIGN.md 4.2, FA4), _read_transcript, the
     # hook's kill-sentinel check and rescue's task text all read through _transcript_lines
-    ("reader.py", 414, "path.open"):
+    ("reader.py", 418, "path.open"):
         "_ends_in_torn_line: read a transcript's last bytes backwards, mode 'rb', never written",
-    ("reader.py", 444, "path.open"): "_transcript_lines: read a transcript line by line, mode 'r'",
-    ("reader.py", 452, "path.open"):
+    ("reader.py", 448, "path.open"): "_transcript_lines: read a transcript line by line, mode 'r'",
+    ("reader.py", 456, "path.open"):
         "_transcript_lines: read on past a torn last line, mode 'r' (surrogateescape)",
-    ("reader.py", 1034, "journal_path.open"): "read journal.jsonl line by line, mode 'r'",
-    ("reader.py", 1323, "meta_path.open"): "read an agent's own *.meta.json, mode 'r'",
-    ("reader.py", 3025, "transcript_path.open"):
+    ("reader.py", 1038, "journal_path.open"): "read journal.jsonl line by line, mode 'r'",
+    ("reader.py", 1327, "meta_path.open"): "read an agent's own *.meta.json, mode 'r'",
+    ("reader.py", 3060, "transcript_path.open"):
         "probe that a transcript can be opened at all, immediately closed again, mode 'r'",
     ("state.py", 236, "os.open"):
         "_backup_writer: create 'state.json.corrupt-<timestamp>' inside the state "
@@ -199,47 +199,47 @@ _ALLOWED_SINK_CALLS = {
     ("state.py", 504, "os.replace"):
         "_write_state: the state store's own atomic rename of its temp file over "
         "state.json, both inside the state directory",
-    ("state.py", 951, "os.open"):
+    ("state.py", 1003, "os.open"):
         "_open_verified_state_dir: open the state directory itself read-only "
         "(O_RDONLY|O_DIRECTORY|O_NOFOLLOW) to fstat it before either disclosure file is "
         "ever touched, and returns this same verified "
         "descriptor for lock_state_dir to keep open and use for every later disclosure "
         "operation instead of reopening by path; reads only, touches no path a caller "
         "names (docs/DESIGN.md 7.5a)",
-    ("state.py", 998, "os.open"):
+    ("state.py", 1050, "os.open"):
         "_open_lock_file_at: open/create state.lock relative to the verified state "
         "directory descriptor (dir_fd), O_CREAT|O_RDWR|O_NONBLOCK|O_NOFOLLOW, mode 0600, "
         "so the held lock always belongs to the directory every disclosure operation "
         "uses; never a caller-named path",
-    ("state.py", 1134, "os.open"):
+    ("state.py", 1186, "os.open"):
         "_open_probe_fd: O_RDONLY|O_NONBLOCK|O_NOFOLLOW probe open of the disclosure "
         "secret or alias registry, both fixed names, either inside the state directory "
         "by path or relative to the verified directory "
         "descriptor via dir_fd -- never a caller-named path (docs/DESIGN.md 7.5, N3a)",
-    ("state.py", 1200, "os.open"):
+    ("state.py", 1252, "os.open"):
         "_fsync_dir_strict: open the state directory itself read-only (O_RDONLY), to "
         "fsync it after the secret create or the registry rename, only when no dir_fd "
         "was given (with dir_fd, it fsyncs that already-open "
         "descriptor directly instead); the disclosure-only sibling of _fsync_dir that "
         "reports failure instead of swallowing it (docs/DESIGN.md 7.5a)",
-    ("state.py", 1299, "os.open"):
+    ("state.py", 1351, "os.open"):
         "create_secret: O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW exclusive create of the "
         "disclosure secret, a fixed name, either inside the state directory by path or "
         " relative to the verified directory "
         "descriptor via dir_fd -- never a caller-named path (docs/DESIGN.md 7.5, N3a)",
-    ("state.py", 1384, "os.open"):
+    ("state.py", 1436, "os.open"):
         "_create_exclusive_temp_file: O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW create of the "
         "alias registry's own temp file, either inside the state directory by path or "
         " relative to the verified directory "
         "descriptor via dir_fd -- never a caller-named path (docs/DESIGN.md 7.5, N3a)",
-    ("state.py", 1426, "os.open"):
+    ("state.py", 1478, "os.open"):
         "_verify_registry_after_commit: O_RDONLY|O_NONBLOCK|O_NOFOLLOW reopen of the "
         "alias registry's own fixed path, right after write_registry_bytes's commit, "
         "either by path or relative to the verified "
         "directory descriptor via dir_fd, to verify type/mode/owner/content from the "
         "descriptor instead of a symlink-following stat() (docs/DESIGN.md 7.5a); "
         "reads only, touches no caller-named path",
-    ("state.py", 1502, "os.rename"):
+    ("state.py", 1554, "os.rename"):
         "write_registry_bytes: the alias registry's own atomic commit, used only when "
         "dir_fd is given -- os.rename(..., "
         "src_dir_fd=dir_fd, dst_dir_fd=dir_fd) renames the temp file over aliases.json "
@@ -247,11 +247,11 @@ _ALLOWED_SINK_CALLS = {
         "atomic overwrite, and os.rename (unlike os.replace) is the function "
         "os.supports_dir_fd actually lists on this platform -- both names, never a "
         "caller-named path (docs/DESIGN.md 7.5, N3a)",
-    ("state.py", 1504, "os.replace"):
+    ("state.py", 1556, "os.replace"):
         "write_registry_bytes: the alias registry's own atomic rename of its temp "
         "file over aliases.json by path, used only when no dir_fd was given, both "
         "inside the state directory (docs/DESIGN.md 7.5, N3a)",
-    ("state.py", 800, "os.replace"):
+    ("state.py", 852, "os.replace"):
         "_write_cache: the live store's or the scan cache's own atomic rename of its temp "
         "file over live.json or scan-cache.json, both inside the state directory "
         "(docs/DESIGN.md 4.14.8, 4.14.9)",
@@ -263,6 +263,10 @@ _ALLOWED_SINK_CALLS = {
         "read_private_bytes: O_RDONLY|O_NONBLOCK|O_NOFOLLOW open of one transcript-cache file "
         "relative to the verified cache directory descriptor, fstat-checked; reads only "
         "(docs/DESIGN.md 4.14.9 item 4)",
+    ("state.py", 746, "os.open"):
+        "append_private_bytes: append one batch of worker-event lines to the private log, O_APPEND, 0600, relative to its verified 0700 folder in the state directory (docs/DESIGN.md 4.14.8)",
+    ("state.py", 769, "os.open"):
+        "read_private_head: read the first KB of the private worker-event log, read-only, to see whether its oldest line passed 30 days (docs/DESIGN.md 4.14.8)",
     ("state.py", 705, "os.open"):
         "write_private_bytes: O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW 0600 create of the transcript "
         "cache's (or the hook gate's, 4.14.5) own temp file relative to the verified cache "
@@ -277,14 +281,14 @@ _ALLOWED_SINK_CALLS = {
     ("stalls.py", 63, "<expr>.open"):
         "_last_line: read the last 1 KB of a background command's output file for codex's "
         "stdin line, mode 'rb', never written (docs/DESIGN.md 4.14.4)",
-    ("live.py", 1513, "path.open"):
+    ("live.py", 1519, "path.open"):
         "SessionFollower._nested_link: read a nested child's .meta.json (at most 64 KB) for its "
         "launcher and launch id, mode 'rb', never written (docs/DESIGN.md 4.14.3)",
-    ("cli.py", 3064, "os.open"):
+    ("cli.py", 3254, "os.open"):
         "_silence_closed_stdout: open the null device write-only and duplicate it onto stdout's "
         "descriptor after watch's reader closed the pipe, so the exit flush has somewhere to go; "
         "writes nothing else (docs/DESIGN.md 4.12)",
-    ("cli.py", 1852, "path.open"):
+    ("cli.py", 1987, "path.open"):
         "_has_a_timestamp: read a run file's first 64 KB for a timestamp before the --since "
         "pre-filter skips it, mode 'rb', never written (docs/DESIGN.md 4.14.9)",
     ("doctor.py", 138, "shutil.which"):
@@ -293,7 +297,7 @@ _ALLOWED_SINK_CALLS = {
     ("doctor.py", 434, "shutil.which"):
         "_claude_path: find the claude executable for doctor's one comparison (docs/DESIGN.md "
         "4.14.12); a read-only PATH lookup, writes nothing",
-    ("doctor.py", 500, "subprocess.run"):
+    ("doctor.py", 506, "subprocess.run"):
         "_check_native: `claude agents --json --all`, one fixed argv, never a shell, stdin closed, "
         "under a timeout, only from `doctor`, never from a hook; on a config it has run with "
         "before it left the config's files unchanged (docs/DESIGN.md 4.14.12)",
@@ -309,13 +313,19 @@ _ALLOWED_SINK_CALLS = {
     ("stalls.py", 79, "<expr>.open"):
         "_tail_lines: read the last 256 KB of a background session's transcript for open_tool_call "
         "and newest_mcp_call, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("workers.py", 210, "<expr>.open"):
+    ("workers.py", 224, "<expr>.open"):
+        "restarted_since: read the last 256 KB of a worker's own transcript for Claude Code's "
+        "restart note, a regular file only, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
+    ("workers.py", 336, "<expr>.open"):
         "read_job: read a background session's job file, at most 1 MB, mode 'rb', never written "
         "(docs/DESIGN.md 4.14.5)",
+    ("worker_sends.py", 266, "<expr>.open"):
+        "_read: read at most 4 MB of appended bytes in a launched worker's own main transcript, "
+        "regular files only, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
     ("watcher.py", 71, "<expr>.open"):
         "_version_ok: read the main transcript's last 64 KB for the Claude Code version, mode "
         "'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("watcher.py", 157, "self.main_path.open"):
+    ("watcher.py", 159, "self.main_path.open"):
         "active_again: read the main transcript's bytes appended since the watcher's last look, "
         "mode 'rb', never written (docs/DESIGN.md 4.14.5)",
     ("hook_gate.py", 105, "<expr>.open"):
@@ -323,10 +333,10 @@ _ALLOWED_SINK_CALLS = {
         "last 64 KB) to look for a mark, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
     ("watch.py", 196, "path.open"):
         "_read_new_journal_lines: read appended journal bytes, mode 'rb', never written",
-    ("reader.py", 3874, "self.path.open"):
+    ("reader.py", 3911, "self.path.open"):
         "ParentIndex._hash_prefix: re-read already-parsed prefix bytes to validate the "
         "incremental cache, mode 'rb', never written",
-    ("reader.py", 4071, "self.path.open"):
+    ("reader.py", 4108, "self.path.open"):
         "ParentIndex._parse_increment: read appended parent-transcript bytes, mode 'rb', "
         "never written",
 }

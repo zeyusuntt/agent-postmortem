@@ -263,6 +263,14 @@ class ToolCall:
     # a string) or 'truncated' (over 1,024 characters); None otherwise. The
     # ledger (4.13.1) turns it into `unexpected_entry_shape` or `truncated_field`.
     _path_state: str | None = field(default=None, compare=False, repr=False)
+    # Reader-private (never in to_dict, out of equality and repr), for a SendMessage call to another
+    # session only (docs/DESIGN.md 4.3 send_undelivered): 'delivered' (`success` true),
+    # 'offline' (`success` true, queued for an offline session), 'failed' (`success` false or an
+    # is_error result); None for a send to a subagent, a result of another shape, or no result.
+    send_outcome: str | None = field(default=None, compare=False, repr=False)
+    # Reader-private: a SendMessage call naming a subagent (its 17-hex id in `to` or `recipient`, or
+    # `recipient_kind` `agent`), never a send to another session.
+    send_to_subagent: bool = field(default=False, compare=False, repr=False)
 
     @property
     def completion(self) -> str:

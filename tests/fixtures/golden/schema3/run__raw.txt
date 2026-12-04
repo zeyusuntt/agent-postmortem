@@ -924,7 +924,7 @@ exit=0
     {
       "detector": "wasted_time",
       "severity": "info",
-      "title": "session ran 1m; 1 subagents used 1m of agent time",
+      "title": "session ran 1m; 1 subagent used 1m of agent time",
       "run_id": "s_311deb29a5",
       "agent_id": null,
       "evidence": [],
@@ -1037,7 +1037,7 @@ exit=0
     {
       "detector": "wasted_time",
       "severity": "info",
-      "title": "session ran 3m; 1 subagents used 2m of agent time",
+      "title": "session ran 3m; 1 subagent used 2m of agent time",
       "run_id": "s_aece06acec",
       "agent_id": null,
       "evidence": [],
@@ -1150,7 +1150,7 @@ exit=0
     {
       "detector": "wasted_time",
       "severity": "info",
-      "title": "session ran 2m; 1 subagents used 2m of agent time",
+      "title": "session ran 2m; 1 subagent used 2m of agent time",
       "run_id": "s_2a74169191",
       "agent_id": null,
       "evidence": [],

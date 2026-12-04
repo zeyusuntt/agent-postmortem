@@ -55,7 +55,7 @@ def test_what_it_covers_comes_before_quick_start_and_is_honest():
         # docs/DESIGN.md 4.14: watch --session and status pass the job's own state through
         ("`claude --bg` sessions", "partial"),
         ("Agent teams", "not yet"),
-        ("Cross-session messages (`SendMessage`)", "not yet"),
+        ("Cross-session messages (`SendMessage`)", "partial"),  # 0.6.0: send_undelivered, lost-send notice
     ):
         assert coverage.get(shape) == expected, shape
     assert "issues/new?template=run_shape_not_covered.yml" in section

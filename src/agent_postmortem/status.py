@@ -14,7 +14,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import live, stalls, state, workers
+from . import events, live, stalls, state, workers
 from .redact import Redactor
 
 # Claude Code's own tool names: the only tool names status prints (a plugin or MCP tool name can
@@ -45,7 +45,8 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def _restore(follower: live.SessionFollower, data: dict) -> None:
+def _restore_main(follower: live.SessionFollower, data: dict) -> dict:
+    """The main transcript's place and facts from the live store; returns its transcripts."""
     transcripts = data.get("transcripts") if isinstance(data.get("transcripts"), dict) else {}
     main_entry = transcripts.get(str(follower.main_path))
     if isinstance(main_entry, dict) and isinstance(main_entry.get("fork_line"), int) \
@@ -53,6 +54,11 @@ def _restore(follower: live.SessionFollower, data: dict) -> None:
         follower.main_tail = live.tail_from(follower.main_path, main_entry)
         follower.main = live.MainFacts.from_dict(main_entry.get("facts"))
         follower._facts_fork_line = main_entry["fork_line"]
+    return transcripts
+
+
+def _restore(follower: live.SessionFollower, data: dict) -> None:
+    transcripts = _restore_main(follower, data)
     sub_dir = follower.session_dir / "subagents"
     prefix = str(sub_dir) + "/"
     for path_str, entry in transcripts.items():
@@ -182,7 +188,8 @@ OLD_BLOCKED_SECONDS = 72 * 3600.0
 
 
 def _background(jobs_root: Path, projects_root: Path, now: float, *,
-                max_reads: int | None = _JOB_STALL_READS, want=None, mine=None) -> dict:
+                max_reads: int | None = _JOB_STALL_READS, want=None, mine=None,
+                only: set[str] | None = None) -> dict:
     """BACKGROUND (4.14.4): every job changed in the last day, and every working or blocked one,
     by native state, except that a working one idle on a command that will not end counts as
     stalled. Only a job whose own state and transcript have not changed for IDLE_SECONDS, whose
@@ -191,11 +198,13 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
     such job is reached, and `scan` reads them all (max_reads None). A blocked
     or failed job says why, by class and never in its own words (workers.classify), and a blocked
     one that delivered counts as `delivered`; `mine` holds the launches of the session asking, by
-    short id (MainFacts.workers), checked against each job's own createdAt."""
+    short id (MainFacts.workers), checked against each job's own createdAt; `only` keeps just the
+    jobs of those short ids (`run`'s WORKERS line)."""
     counts: dict[str, int] = {}
     listed: list[dict] = []
     try:
-        job_dirs = sorted(p for p in jobs_root.iterdir() if p.is_dir())
+        job_dirs = sorted(p for p in jobs_root.iterdir() if p.is_dir()
+                          and (only is None or p.name in only))
     except OSError:
         job_dirs = []
     jobs = []
@@ -288,6 +297,55 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
     return {"counts": counts, "sessions": listed}
 
 
+# scan reads at most this much of a session's main transcript past where the live store left it:
+# a session with the plugin is read up to its last tool call, and one with no store entry would be
+# read whole into memory (the largest main transcript on the reference machine is 214 MB)
+_SCAN_READ_BYTES = 16 << 20
+
+
+def silent_commands(main_paths: dict[str, Path], now: float) -> dict[str, dict]:
+    """docs/DESIGN.md 4.7, LIVE NOW: for each session transcript (by run id) the background
+    commands the per-call hook would call silent or waiting on stdin (4.14.4's rules), counted,
+    or nothing for a session with none. Only the main transcript is read, from where the live
+    store left it, and nothing is saved, so scan writes no live state. A transcript that is no
+    regular file, cannot be read, or has more than _SCAN_READ_BYTES unread says nothing."""
+    found: dict[str, dict] = {}
+    if not main_paths:
+        return found
+    data = state.read_cache(state.live_store_path())
+    for run_id, main_path in main_paths.items():
+        try:  # a FIFO with no writer would hold the open for ever
+            info = Path(main_path).stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            follower = live.SessionFollower(main_path, caller_session=None)
+            _restore_main(follower, data)
+            # what Tail.read would take: a replaced or shorter file from its first byte, checked
+            # before the fork probe reads its head
+            tail = follower.main_tail
+            replaced = (tail.inode is not None and info.st_ino != tail.inode) \
+                or info.st_size < tail.offset
+            if info.st_size - (0 if replaced else tail.offset) > _SCAN_READ_BYTES:
+                continue
+            # a moved fork boundary is read again from line 1
+            if follower._fork_boundary() != follower._facts_fork_line \
+                    and info.st_size > _SCAN_READ_BYTES:
+                continue
+            follower.read_main()
+        except (OSError, ValueError):
+            continue
+        if follower.main_tail.failed:
+            continue
+        silent = [c for c in stalls.running_commands(follower.main, now) if c["silent"]]
+        if not silent:
+            continue
+        quiet = [c["silent_seconds"] for c in silent if c["silent_seconds"] is not None]
+        found[run_id] = {"commands": len(silent),
+                         "waiting_on_stdin": sum(1 for c in silent if c["waiting_on_stdin"]),
+                         "silent_seconds": max(quiet) if quiet else None}
+    return found
+
+
 def own_workers(main_path: Path) -> dict[str, dict]:
     """The workers a session launched, from its transcript (for `scan`, which reads the caller's
     session only for this)."""
@@ -335,11 +393,8 @@ def _job_stall(main: Path, now: float, kinds: dict[str, str],
 def _job_name_and_cwd(job_dir: Path) -> tuple[str | None, str | None]:
     """A background session's own name and working directory from its state.json (0.4): printed
     at `--local` (the name and the directory's last component) and `--raw` only."""
-    try:
-        data = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None, None
-    if not isinstance(data, dict):
+    data = workers.read_job(str(job_dir / "state.json"))  # regular files only: a pipe never answers
+    if data is None:
         return None, None
     name, cwd = data.get("name"), data.get("cwd")
     name = " ".join(_CONTROL_RE.sub(" ", name).split())[:_JOB_NAME_MAX] if isinstance(name, str) \
@@ -394,7 +449,9 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
     checks = data.get("checks") if isinstance(data.get("checks"), dict) else {}
     cached: dict = {}
     rows: list[dict] = []
-    counts = {"running": 0, "returned": 0, "interrupted": 0, "failed": 0, "waiting": 0}
+    counts = {"running": 0, "returned": 0, "interrupted": 0, "failed": 0, "waiting": 0,
+              "unknown": 0}
+    ended = stalls.session_ended(main_path)  # then nothing of it runs (field test 2026-11-18)
     for agent_id in follower._agent_ids():
         sub = follower.subs.get(agent_id)
         facts = sub.facts if sub is not None else None
@@ -427,6 +484,8 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
             row["state"] = "interrupted"
             row["cause"] = _explained(follower, agent_id, sub)
             row["at"] = sub.facts.final_ts
+        elif ended:
+            row["state"] = "unknown"  # no return recorded, and its session is not running
         else:
             row["state"] = "running"
         counts[row["state"]] += 1
@@ -475,7 +534,45 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
                 for run_id in follower.main.workflows)),
         "background": background_rows,
         "names_unavailable": follower.names.unavailable,
+        "history": _history(main_path, stamp),
     }
+
+
+# docs/DESIGN.md 4.14.8: what this session's workers went through, from the worker events log
+HISTORY_SECONDS = 86400.0
+
+
+def _history(main_path: Path, now: float) -> list[dict]:
+    """Each worker this session launched with trouble in the last day, as the events log holds
+    it, except one still in that trouble now (BACKGROUND lists it): `{short, session, session_id,
+    intervals}`."""
+    # every row the log keeps, so a block that began before the day is still whole; the spans
+    # that reach into the day are kept
+    rows = events.read(launcher=main_path.stem)
+    by_worker: dict[str, list[dict]] = {}
+    for row in rows:
+        by_worker.setdefault(row["short"], []).append(row)
+    found = []
+    cutoff = now - HISTORY_SECONDS
+    for short, own in by_worker.items():
+        # an ending is an instant, so it counts by when it happened; a state counts while it lasted
+        spans = [span for span in events.intervals(own)
+                 if (span["since"] >= cutoff if span["class"] in events._ENDINGS
+                     else span["until"] is None or span["until"] >= cutoff)]
+        if not spans:
+            continue
+        text = events.words(spans)
+        if text is None or (spans[-1]["until"] is None
+                            and spans[-1]["class"] in events.LIVE_TROUBLE):
+            continue
+        session_id = next((row["session"] for row in reversed(own)
+                           if isinstance(row.get("session"), str)), None)
+        matches = sorted(main_path.parent.parent.glob(f"*/{session_id}.jsonl")) \
+            if session_id and workers._SESSION_ID_RE.fullmatch(session_id) else []
+        found.append({"short": short, "session_id": session_id,
+                      "session": live.session_public_id(matches[0]) if matches else None,
+                      "intervals": spans})
+    return found
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -511,9 +608,11 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
         f"{counts['interrupted']} interrupted, {counts['failed']} failed"
         + (f", {counts['waiting']} waiting on their own background work"
            if counts["waiting"] else "")
+        + (f", {counts['unknown']} with no return" if counts.get("unknown") else "")
         + ")"
     ]
-    order = {"running": 0, "interrupted": 1, "failed": 2, "returned": 3, "waiting": 4}
+    order = {"running": 0, "unknown": 1, "interrupted": 2, "failed": 3, "returned": 4,
+             "waiting": 5}
     named = redactor.level in ("local", "raw")
     listed = 0
     for row in sorted(snap["subagents"], key=lambda r: (order[r["state"]], r["agent"])):
@@ -531,6 +630,10 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
             if row.get("edited"):
                 parts.append(f"edited {_plural(row['edited'], 'file')}")
             lines.append(_row("RUNNING", "  ".join([row["agent"], *parts])))
+        elif state_word == "unknown":
+            parts = [f"edited {_plural(row['edited'], 'file')}"] if row.get("edited") else []
+            lines.append(_row("NO RETURN", "  ".join([row["agent"], "its session is not running",
+                                                      *parts])))
         elif state_word == "interrupted":
             cause = row.get("cause") or "nothing in this session stopped it"
             cause = redactor(cause) if redactor.level != "raw" else cause
@@ -663,6 +766,16 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
         if old:
             lines.append(_row("BLOCKED", f"{len(old)} more in other sessions, for over 3 days "
                                          f"(--json lists them)"))
+    for entry in snap.get("history") or []:
+        if redactor.level == "raw":
+            who = entry.get("session_id") or entry["short"]
+        elif named:
+            who = entry["short"]
+        else:
+            who = entry.get("session") or "a background session"
+        text = events.words(entry["intervals"], labels=named)
+        lines.append(_row("HISTORY", f"{who}  {text}"))
+        listed += 1
     if snap.get("names_unavailable"):
         lines.append("  (stable aliases unavailable)")
     if listed and not named:
@@ -750,6 +863,17 @@ def render_json(snap: dict, redactor: Redactor) -> str:
             command.pop("task_id", None)
         if isinstance(shown.get("stalled"), dict):
             shown["stalled"].pop("task_ids", None)
+    for entry in shown.get("history") or []:
+        if redactor.level != "raw":
+            entry.pop("session_id", None)
+        if not named:
+            entry.pop("short", None)
+            for span in entry.get("intervals") or []:
+                span.pop("label", None)
+        elif redactor.level == "local":
+            for span in entry.get("intervals") or []:
+                if isinstance(span.get("label"), str):
+                    span["label"] = redactor(span["label"])  # an account name inside is hidden
     for row in shown["subagents"]:
         if named and row.get("agent_id"):
             row["agent"] = row["agent_id"]

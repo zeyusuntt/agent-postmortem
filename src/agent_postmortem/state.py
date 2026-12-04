@@ -729,6 +729,58 @@ def write_private_bytes(path: Path, data: bytes) -> None:
         os.close(dir_fd)
 
 
+def append_private_bytes(path: Path, data: bytes) -> int | None:
+    """docs/DESIGN.md 4.14.8: append data to a private file (created 0600 if missing), relative to
+    its verified 0700 directory under the 0700 state directory, in one write with O_APPEND. The
+    size after it, or None when the directory or file is not private or anything fails: a log
+    that cannot be written is no reason to fail the caller."""
+    path = Path(path)
+    try:
+        dir_fd = _open_private_dir(path.parent, create=True)
+    except (OSError, StateError):
+        return None
+    if dir_fd is None:
+        return None
+    try:
+        # O_NONBLOCK: a FIFO left in its place would hold the open, and the caller's lock, for ever
+        fd = os.open(path.name, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK | _NOFOLLOW,
+                     0o600, dir_fd=dir_fd)
+        try:
+            info = os.fstat(fd)
+            if not _private(info, stat.S_ISREG):
+                return None
+            _write_full(fd, data, what="private log")
+            return info.st_size + len(data)
+        finally:
+            os.close(fd)
+    except (OSError, StateError):
+        return None
+    finally:
+        os.close(dir_fd)
+
+
+def read_private_head(path: Path, size: int) -> bytes | None:
+    """The first `size` bytes of a private file, as read_private_bytes checks it, or None."""
+    path = Path(path)
+    dir_fd = _open_private_dir(path.parent, create=False)
+    if dir_fd is None:
+        return None
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW, dir_fd=dir_fd)
+    except OSError:
+        os.close(dir_fd)
+        return None
+    try:
+        if not _private(os.fstat(fd), stat.S_ISREG):
+            return None
+        return os.read(fd, size)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+        os.close(dir_fd)
+
+
 def prune_private_files(directory: Path, written_before: float) -> None:
     """Remove the cache files of a private cache directory, and the temp files a killed write
     left there, last written before `written_before` (epoch seconds): only names of those two

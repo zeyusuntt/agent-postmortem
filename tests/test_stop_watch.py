@@ -283,7 +283,9 @@ def test_a_newer_watcher_takes_over(tmp_path, monkeypatch, capsys):
 
 def test_all_workers_finished_and_told_leaves(tmp_path, monkeypatch, capsys):
     m = _manager(tmp_path, monkeypatch, capsys)
-    m.job(state="stopped", mtime_ago=5)
+    m.job(state="done", output={"result": "r"}, mtime_ago=700)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    m.job(state="stopped", output={"result": "r"}, mtime_ago=5)  # after it delivered: no word
     life = Life(m)
     assert life.run() == 0 and life.polls <= 1
 
@@ -606,7 +608,10 @@ def test_a_removed_job_keeps_no_watcher_alive(tmp_path, monkeypatch, capsys):
 
     m = _manager(tmp_path, monkeypatch, capsys)
     shutil.rmtree(m.jobs / SHORT)
+    first = Life(m)
+    assert first.run() == 2 and "is gone" in capsys.readouterr().err  # told once (4.14.5)
     life = Life(m)
+    life.now = first.now
     assert life.run() == 0 and life.polls <= 1
 
 
@@ -676,8 +681,10 @@ def test_a_job_removed_during_the_cooldown_wakes_nothing(tmp_path, monkeypatch, 
         record["last_wake"] = time.time()
     life = Life(m)
     life.events[2] = lambda: shutil.rmtree(m.jobs / SHORT)
-    assert life.run() == 0
-    assert capsys.readouterr().err == ""
+    assert life.run() == 2  # after the cooldown, and only that it is gone: its prompt is no more
+    err = capsys.readouterr().err
+    assert "is gone" in err and "approve" not in err, err
+    assert life.now - time.time() >= watcher.WAKE_COOLDOWN_SECONDS - 2 * watcher.POLL_SECONDS
 
 
 def test_one_failed_stat_does_not_end_the_watch(tmp_path, monkeypatch, capsys):

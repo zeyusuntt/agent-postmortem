@@ -546,6 +546,150 @@ exit=4
       "unfinished_state": "no terminal record"
     },
     {
+      "run_id": "s_01fdc920e9",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:c5b440f292e9",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "DEGRADED",
+      "top_detector": "session_limit",
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
+      "run_id": "s_253f7e6828",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:9bafbd5ec6b4",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "CLEAN",
+      "top_detector": null,
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
+      "run_id": "s_28144c2e76",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:dcf91fa03a38",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "DEGRADED",
+      "top_detector": "session_limit",
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
+      "run_id": "s_32e3ff6b8c",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:ba4977616051",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "CLEAN",
+      "top_detector": null,
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
+      "run_id": "s_bf17070042",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:4aeffcf8c9be",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "DEGRADED",
+      "top_detector": "send_undelivered",
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
+      "run_id": "s_d37134e957",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:6cef4ac45f62",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "CLEAN",
+      "top_detector": null,
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
+      "run_id": "s_e0a99f5bbc",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:12930aea0c41",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "CLEAN",
+      "top_detector": null,
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
+      "run_id": "s_ef27189c41",
+      "kind": "session",
+      "date": "2026-09-26",
+      "project": "project:383a9b0cc24f",
+      "agents": 0,
+      "attempts": 0,
+      "verdict": "DEGRADED",
+      "top_detector": "session_limit",
+      "finished": null,
+      "attention": false,
+      "attention_reason": null,
+      "age": "6d ago",
+      "possibly_live": false,
+      "paths_at_risk": 0,
+      "paths_at_risk_complete": false,
+      "unfinished_state": null
+    },
+    {
       "run_id": "wf_00000000-c01",
       "kind": "workflow",
       "date": "2026-09-26",
@@ -626,23 +770,147 @@ exit=4
       "wasted_hours": 1.4838888888888888
     },
     "session": {
-      "runs": 10,
+      "runs": 18,
       "subagents": 9,
       "interrupted": 5
     },
     "findings_per_detector": {
       "attempt_failed": 19,
-      "wasted_time": 34,
+      "wasted_time": 42,
       "silent_retry": 9,
-      "bash_backgrounded": 2,
+      "bash_backgrounded": 3,
       "bash_timeout": 2,
       "claim_contradiction": 8,
       "codex_write_denied": 4,
       "missing_artifact": 3,
       "mislabeled_kill": 11,
-      "structured_output_failure": 1
+      "structured_output_failure": 1,
+      "send_undelivered": 1,
+      "session_limit": 3,
+      "session_restarted": 1
     }
-  }
+  },
+  "new_issues": [
+    {
+      "detector": "session_limit",
+      "signature": null,
+      "severity": "major",
+      "new": true,
+      "first_seen": "2026-09-26T09:00:00+00:00",
+      "last_seen": "2026-09-26T09:00:00+00:00",
+      "runs": 3,
+      "findings": 3,
+      "runs_last_7_days": 3,
+      "runs_previous_7_days": 0,
+      "example": {
+        "run_id": "s_01fdc920e9",
+        "at": "2026-09-26T09:00:00+00:00",
+        "title": "session stopped on its 5-hour usage limit, resets 12:10am, and did nothing after"
+      }
+    },
+    {
+      "detector": "attempt_failed",
+      "signature": "api_error",
+      "severity": "major",
+      "new": true,
+      "first_seen": "2026-09-26T09:34:55+00:00",
+      "last_seen": "2026-09-26T09:34:55+00:00",
+      "runs": 1,
+      "findings": 1,
+      "runs_last_7_days": 1,
+      "runs_previous_7_days": 0,
+      "example": {
+        "run_id": "wf_00000000-c01",
+        "at": "2026-09-26T09:34:55+00:00",
+        "title": "agent-1 attempt 1 failed: a server error occurred; the key was not retried"
+      }
+    },
+    {
+      "detector": "attempt_failed",
+      "signature": "machine_sleep",
+      "severity": "major",
+      "new": true,
+      "first_seen": "2026-09-26T09:24:55+00:00",
+      "last_seen": "2026-09-26T09:24:55+00:00",
+      "runs": 1,
+      "findings": 1,
+      "runs_last_7_days": 1,
+      "runs_previous_7_days": 0,
+      "example": {
+        "run_id": "wf_00000000-c01",
+        "at": "2026-09-26T09:24:55+00:00",
+        "title": "agent-2 attempt 1 failed: the machine went to sleep; the key was not retried"
+      }
+    },
+    {
+      "detector": "attempt_failed",
+      "signature": "usage_limit_session",
+      "severity": "major",
+      "new": true,
+      "first_seen": "2026-09-26T09:04:55+00:00",
+      "last_seen": "2026-09-26T10:44:55+00:00",
+      "runs": 1,
+      "findings": 2,
+      "runs_last_7_days": 1,
+      "runs_previous_7_days": 0,
+      "example": {
+        "run_id": "wf_00000000-c01",
+        "at": "2026-09-26T10:44:55+00:00",
+        "title": "agent-4 attempt 1 failed: session usage limit reached, resets 2pm; the key was not retried"
+      }
+    },
+    {
+      "detector": "attempt_failed",
+      "signature": "usage_limit_weekly",
+      "severity": "major",
+      "new": true,
+      "first_seen": "2026-09-26T09:14:55+00:00",
+      "last_seen": "2026-09-26T09:14:55+00:00",
+      "runs": 1,
+      "findings": 1,
+      "runs_last_7_days": 1,
+      "runs_previous_7_days": 0,
+      "example": {
+        "run_id": "wf_00000000-c01",
+        "at": "2026-09-26T09:14:55+00:00",
+        "title": "agent-5 attempt 1 failed: weekly usage limit reached, resets Monday 9am; the key was not retried"
+      }
+    },
+    {
+      "detector": "send_undelivered",
+      "signature": null,
+      "severity": "major",
+      "new": true,
+      "first_seen": "2026-09-26T09:01:01+00:00",
+      "last_seen": "2026-09-26T09:30:01+00:00",
+      "runs": 1,
+      "findings": 1,
+      "runs_last_7_days": 1,
+      "runs_previous_7_days": 0,
+      "example": {
+        "run_id": "s_bf17070042",
+        "at": "2026-09-26T09:30:01+00:00",
+        "title": "all 3 messages this session sent to other sessions were not delivered: 2 queued for a session that was offline, 1 failed and was not sent again"
+      }
+    },
+    {
+      "detector": "session_restarted",
+      "signature": null,
+      "severity": "minor",
+      "new": true,
+      "first_seen": "2026-09-26T09:01:20+00:00",
+      "last_seen": "2026-09-26T09:01:20+00:00",
+      "runs": 1,
+      "findings": 1,
+      "runs_last_7_days": 1,
+      "runs_previous_7_days": 0,
+      "example": {
+        "run_id": "s_253f7e6828",
+        "at": "2026-09-26T09:01:20+00:00",
+        "title": "session was restarted 1 time after its process exited unexpectedly; 1 Bash call it was in has no result, and the session may have run it again"
+      }
+    }
+  ]
 }
 <<<STDERR>>>
 SKIPPED       2 unreadable lines in 2 runs (wf_00000000-c08, wf_b0000000-002), still scanned; agent-postmortem run <run-id> --json lists each line under diagnostics

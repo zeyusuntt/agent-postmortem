@@ -57,7 +57,9 @@ def test_share_all_row_carries_the_project_alias_and_no_planted_value(planted, c
 
 def test_share_triage_has_its_structural_lines_and_no_planted_value(planted, capsys):
     _code, out, err = _scan(planted, capsys)
-    assert out.startswith("NEEDS ATTENTION (1 of 1 runs)\n")
+    # docs/DESIGN.md 4.15.4: fresh fixtures have under 7 days of logs, so one ISSUES line opens
+    assert out.splitlines()[0].startswith("ISSUES  3; none called new, since the logs start ")
+    assert out.splitlines()[1] == "NEEDS ATTENTION (1 of 1 runs)"
     assert f"-> agent-postmortem run {plant.WF_ID}" in out
     assert "ALL TIME" in out
     h.assert_nothing_planted(out, planted)
@@ -85,7 +87,9 @@ def test_local_all_shows_the_project_directory_name_and_no_absolute_path(planted
 def test_local_triage_has_the_label_the_structure_and_no_absolute_path(planted, capsys):
     _code, out, _err = _scan(planted, capsys, "--local")
     assert out.splitlines()[0] == h.LOCAL_LABEL
-    assert out.splitlines()[1] == "NEEDS ATTENTION (1 of 1 runs)"
+    # docs/DESIGN.md 4.15.4: fresh fixtures have under 7 days of logs, so one ISSUES line opens
+    assert out.splitlines()[1].startswith("ISSUES  3; none called new, since the logs start ")
+    assert out.splitlines()[2] == "NEEDS ATTENTION (1 of 1 runs)"
     h.assert_no_absolute_path(out, planted)
 
 

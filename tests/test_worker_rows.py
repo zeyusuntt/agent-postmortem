@@ -11,6 +11,7 @@ import io
 import json
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 from live_helpers import FAKE_UUID, tool_result, tool_use, write_jsonl
@@ -201,6 +202,23 @@ def test_scan_counts_old_blocked_rows_of_other_sessions(tmp_path, capsys, monkey
         _session(m, short)
     _code, out = _scan(m, capsys, monkeypatch)
     assert "3 more blocked in other sessions for over 3 days" in out, out
+
+
+def test_old_blocked_rows_count_in_the_header_and_say_the_oldest_age(
+        tmp_path, capsys, monkeypatch):
+    """Field test 2026-11-18: "NEEDS ATTENTION (0 of 190 runs)" over two workers blocked 4 days;
+    a reader skimming the header was told nothing is wrong."""
+    m = Manager(tmp_path)
+    for short, days in (("0a0b0c01", 4), ("0a0b0c02", 6)):
+        m.job(short, state="blocked", needs="awaiting input", mtime_ago=days * 86400)
+        _session(m, short)
+    _code, out = _scan(m, capsys, monkeypatch)
+    lines = out.splitlines()
+    head = next(line for line in lines if line.startswith("NEEDS ATTENTION"))
+    assert head.startswith("NEEDS ATTENTION (2 of "), head
+    assert ("  2 more blocked in other sessions for over 3 days, the oldest for 6d: "
+            "agent-postmortem status") in lines, out
+    assert "nothing needs attention" not in out
     assert "BLOCKED  waiting" not in out, out
 
 
@@ -373,3 +391,80 @@ def test_the_readmes_worker_line_is_what_the_hook_prints():
               "label": "approve Entering worktree", "age": 900.0}
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     assert f"`{workers.line(worker)}`" in readme
+
+
+def test_an_old_blocked_session_that_is_already_a_candidate_is_counted_once(
+        tmp_path, capsys, monkeypatch):
+    """Review round 1: "NEEDS ATTENTION (2 of 1 runs)" when the folded session was a candidate."""
+    from agent_postmortem import cli
+
+    blocked = [{"session": "s_0000000001", "state": "blocked", "class": workers.QUESTION,
+                "age_seconds": 5 * 86400, "mine": False}]
+    candidates = [{"run": SimpleNamespace(run_id="s_0000000001"), "reason": "r",
+                   "sort_key": (0,)}]
+    extra, older, oldest = cli._fold_blocked(blocked, candidates, [], {"s_0000000001"}, "share")
+    assert (extra, older, len(candidates)) == (0, 0, 1)
+
+
+def test_run_on_the_launching_session_names_its_blocked_workers(tmp_path, capsys, monkeypatch):
+    """Field test 2026-11-18: `run` on a tower whose worker sat 4 days on a permission prompt said
+    CLEAN and nothing else; only `status` named it."""
+    m = Manager(tmp_path)
+    m.launched()
+    m.job(state="blocked", needs=PERMISSION, mtime_ago=4 * 86400)
+    _session(m, SHORT)
+    assert main(["run", str(m.main)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    public = live.session_public_id(m.main)
+    assert lines[2] == (f"WORKERS  this session launched 1 background session; 1 is blocked now, "
+                        f"for 4d: agent-postmortem status {public}"), lines[:4]
+
+
+def test_run_says_nothing_of_workers_that_need_nobody(tmp_path, capsys, monkeypatch):
+    m = Manager(tmp_path)
+    m.launched()
+    m.job(state="done", output={"result": "r"}, mtime_ago=600)
+    assert main(["run", str(m.main)]) == 0
+    assert "WORKERS" not in capsys.readouterr().out
+
+
+def test_run_names_a_stalled_worker_too(tmp_path, capsys, monkeypatch):
+    """Review: `run` read no stall, so a worker `status` shows as STALLED was left out."""
+    from agent_postmortem import stalls, status
+
+    m = Manager(tmp_path)
+    m.launched()
+    m.job(state="working", tempo="idle", mtime_ago=3 * 3600)
+    worker = _session(m, SHORT)
+    old = time.time() - 3 * 3600
+    os.utime(m.main.parent / f"{SHORT}-0000-4000-8000-000000000000.jsonl", (old, old))
+    monkeypatch.setattr(stalls, "live_sessions",
+                        lambda root: {f"{SHORT}-0000-4000-8000-000000000000": "bg"})
+    monkeypatch.setattr(status, "_job_stall", lambda main, now, kinds: {
+        "idle_seconds": 3 * 3600, "commands": 1, "waiting_on_stdin": 0, "silent_seconds": 3 * 3600})
+    assert main(["run", str(m.main)]) == 0
+    line = capsys.readouterr().out.splitlines()[2]
+    assert line.startswith("WORKERS  this session launched 1 background session; 1 is stalled"), \
+        (line, worker)
+
+
+def test_run_reads_no_more_than_its_cap_when_the_fork_boundary_moved(tmp_path, monkeypatch):
+    from agent_postmortem import cli, live, status
+
+    m = Manager(tmp_path)
+    m.launched()
+    monkeypatch.setattr(status, "_SCAN_READ_BYTES", 64)
+
+    def restored(follower, data):  # the store read it all, at another fork boundary
+        follower.main_tail.offset = follower.main_path.stat().st_size
+        follower._facts_fork_line = 0
+
+    monkeypatch.setattr(status, "_restore", restored)
+    monkeypatch.setattr(live.SessionFollower, "_fork_boundary", lambda self: 7)
+
+    def never(self):
+        raise AssertionError("read past the cap")
+
+    monkeypatch.setattr(live.SessionFollower, "read_main", never)
+    run = SimpleNamespace(kind="session", path=m.main)
+    assert cli._workers_now_line(run) is None

@@ -474,13 +474,23 @@ def test_failed_line_skips_trailing_hook_success_attachments(monkeypatch, capsys
     assert line.endswith("attempt 1: session usage limit reached, resets 18:00.")
 
 
-@pytest.mark.parametrize("tail", [lambda ts: _user_text(ts, "carry on"), _system_entry])
-def test_failed_line_with_a_user_or_system_entry_after_the_limit_text_is_not_attributed(
-    monkeypatch, capsys, tmp_path, tail
+def test_failed_line_with_a_user_entry_after_the_limit_text_is_not_attributed(
+    monkeypatch, capsys, tmp_path
 ):
-    line = _failed_line_for_tail(monkeypatch, capsys, tmp_path, [tail])
+    line = _failed_line_for_tail(monkeypatch, capsys, tmp_path,
+                                 [lambda ts: _user_text(ts, "carry on")])
     assert "cause not recorded" in line
     assert "usage limit" not in line
+
+
+def test_failed_line_with_only_a_system_entry_after_the_limit_text_is_attributed(
+    monkeypatch, capsys, tmp_path
+):
+    """docs/DESIGN.md 4.13.2 (2026-11-18): only a user or assistant entry ends finality, so the
+    metadata lines a session writes after its last message do not hide a usage limit. On the
+    real workflows of the maintainer's machine the attempt_failed findings did not change."""
+    line = _failed_line_for_tail(monkeypatch, capsys, tmp_path, [_system_entry])
+    assert line.endswith("attempt 1: session usage limit reached, resets 18:00."), line
 
 
 def test_failed_line_does_not_call_a_kill_sentinel_lookalike_interrupted(

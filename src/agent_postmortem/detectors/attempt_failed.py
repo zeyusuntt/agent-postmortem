@@ -1,14 +1,14 @@
 """attempt_failed: names the cause of a workflow attempt the journal closed
 with a `failed` event. The cause is read from exactly one place: the attempt's own
-last transcript entry (not counting trailing attachment entries), never a
+last user or assistant transcript entry, never a
 wider window and never a user-authored prompt -- a fixture whose prompt
 merely mentions "API Error" must still come back unattributed
 (tests/fixtures/runs/attempt_failed_causes's af-decoy key, docs/DESIGN.md 4.3's disposition N6).
-docs/DESIGN.md 4.13.2 (v0.3 N1): the four runtime-cause markers and the kill sentinel are read as
+docs/DESIGN.md 4.13.2 (v0.3 N1): the five runtime-cause markers and the kill sentinel are read as
 anchored, not-in-payload MarkerHits on the attempt's own last event, never
 Event.text.startswith directly -- the registry's own permitted shapes
 already restrict these ids to the attempt's final transcript entry (the
-four causes) or a user entry (the sentinel), so an anchored hit there is, by
+five causes) or a user entry (the sentinel), so an anchored hit there is, by
 construction, on the last event whenever the last event itself carries one.
 """
 
@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 
 from .. import severity as severity_rules
-from ..markers import USAGE_LIMIT_SESSION, USAGE_LIMIT_WEEKLY
+from ..markers import USAGE_LIMIT_5H, USAGE_LIMIT_SESSION, USAGE_LIMIT_WEEKLY
 from ..models import Attempt, Event, Finding, Run
 from .base import (
     KINDS_BOTH,
@@ -47,21 +47,23 @@ def _clean_reset_time(remainder: str) -> str:
 
 # (canonical marker id, title phrase, retry_now) -- one row per
 # runtime-produced marker a `failed` attempt's last transcript entry can
-# carry (docs/DESIGN.md 4.3, 4.13.2). Order does not matter: the four ids
+# carry (docs/DESIGN.md 4.3, 4.13.2). Order does not matter: the five ids
 # are mutually exclusive by construction (each anchors on a distinct,
 # non-overlapping prefix of the same final entry).
 _CAUSE_TABLE: tuple[tuple[str, str, str], ...] = (
     ("usage_limit_session", "session usage limit reached", "no"),
     ("usage_limit_weekly", "weekly usage limit reached", "no"),
+    ("usage_limit_5h", "5-hour usage limit reached", "no"),
     ("machine_sleep", "the machine went to sleep", "yes"),
     ("api_error", "a server error occurred", "yes"),
 )
 
-# The two usage-limit markers alone carry a reset time after the fixed
+# The three usage-limit markers alone carry a reset time after the fixed
 # prefix; machine_sleep and api_error do not.
 _RESET_TIME_FRAGMENTS = {
     "usage_limit_session": USAGE_LIMIT_SESSION[0],
     "usage_limit_weekly": USAGE_LIMIT_WEEKLY[0],
+    "usage_limit_5h": USAGE_LIMIT_5H[0],
 }
 
 
@@ -75,10 +77,10 @@ def _cause_from_last_event(attempt: Attempt, event: Event) -> tuple[str, str, st
     """(cause, title phrase, reset_time) from the caller's own last
     transcript entry, checked only there, never anywhere else (docs/
     DESIGN.md 4.3): the registry's final_assistant_entry shape already
-    restricts usage_limit_session/weekly, machine_sleep, and api_error to
+    restricts usage_limit_session/weekly/5h, machine_sleep, and api_error to
     exactly this entry, so an anchored hit for one of them is never
     misattributed to a marker merely quoted inside ordinary prose elsewhere.
-    Returns None when none of the four ids anchor there."""
+    Returns None when none of the five ids anchor there."""
     for marker, phrase, _retry in _CAUSE_TABLE:
         if not _anchored_on_event(attempt, marker, event):
             continue
@@ -100,7 +102,7 @@ def _cause_from_last_event(attempt: Attempt, event: Event) -> tuple[str, str, st
 
 
 def _retry_now_for(cause: str) -> str:
-    """'no' for both usage limits, 'yes' for machine_sleep and api_error,
+    """'no' for all usage limits, 'yes' for machine_sleep and api_error,
     'unknown' for interrupted and unattributed (docs/DESIGN.md 4.3)."""
     for table_cause, _phrase, retry_now in _CAUSE_TABLE:
         if table_cause == cause:
@@ -152,8 +154,8 @@ class AttemptFailed:
             if attempt.outcome != "failed":
                 continue
 
-            # docs/DESIGN.md 4.13.2: trailing attachment entries do not count as the
-            # attempt's final entry (the reader's marker shape skips them the same way).
+            # docs/DESIGN.md 4.13.2: the last user or assistant entry; the
+            # reader anchors final-assistant markers on exactly the same entry.
             last_event = final_event(attempt.events)
             cause = "unattributed"
             phrase: str | None = None
@@ -184,7 +186,7 @@ class AttemptFailed:
             evidence = [evidence_line(run, last_event)] if last_event is not None else []
             rule_id = (
                 RULE_ID_USAGE_LIMIT
-                if cause in ("usage_limit_session", "usage_limit_weekly")
+                if cause in _RESET_TIME_FRAGMENTS
                 else None
             )
 

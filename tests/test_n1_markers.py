@@ -466,6 +466,7 @@ def test_shell_guard_block_payload_negative(tmp_path, monkeypatch):
 
 _FINAL_ENTRY_CASES = [
     ("usage_limit_session", "You've hit your session limit · resets 2pm", "runtime_assistant"),
+    ("usage_limit_5h", "You've hit your 5-hour limit · resets 12:10am", "runtime_assistant"),
     ("usage_limit_weekly", "You've hit your weekly limit · resets Monday", "runtime_assistant"),
     ("machine_sleep", "API Error: Your computer went to sleep", "runtime_assistant"),
     ("api_error", "API Error: Server error mid-response", "runtime_assistant"),

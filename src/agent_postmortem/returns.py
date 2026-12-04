@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +42,36 @@ RECORDED_TOOLS = (*AGENT_LAUNCH_TOOLS, SEND_TOOL)
 _TERMINAL_WORDS = frozenset({"completed", "failed", "killed", "stopped", "cancelled"})
 _STOPPED_WORDS = frozenset({"killed", "stopped", "cancelled"})
 QUEUED_PREFIX = "Message queued for delivery"
+# a subagent's own id, as a SendMessage `to` or `recipient`
+_SUBAGENT_ID_RE = re.compile(r"[0-9a-f]{17}")
+
+
+def _subagent_id(value: object) -> bool:
+    return isinstance(value, str) and _SUBAGENT_ID_RE.fullmatch(value) is not None
+
+
+def marks_subagent(tool_input: object) -> bool:
+    """A SendMessage input that marks its target a subagent beside `to`: `recipient_kind`
+    `agent`, or a 17-hex `recipient` (docs/DESIGN.md 4.14.5; on real logs here `recipient` always
+    equalled `to`, and all 24 sends of kind `agent` had a 17-hex `to`)."""
+    return isinstance(tool_input, dict) and (
+        tool_input.get("recipient_kind") == "agent" or _subagent_id(tool_input.get("recipient")))
+
+
+def sends_to_subagent(tool_input: object) -> bool:
+    """marks_subagent, or a 17-hex `to`: never a send to another session (docs/DESIGN.md 4.3
+    send_undelivered)."""
+    return marks_subagent(tool_input) or (
+        isinstance(tool_input, dict) and _subagent_id(tool_input.get("to")))
+
+
+def subagent_result(result: object) -> bool:
+    """A SendMessage result in a subagent's resume or queued shape."""
+    if not isinstance(result, dict):
+        return False
+    message = result.get("message")
+    return "resumedAgentId" in result or (
+        isinstance(message, str) and message.startswith(QUEUED_PREFIX))
 
 RETURNED = "returned"
 REPORTED_FAILED = "reported_failed"

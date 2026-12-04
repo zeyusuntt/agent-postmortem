@@ -145,7 +145,7 @@ other way. A `failed`
 event carries `key` and `agentId` and marks an attempt the runtime gave up
 on (observed causes on real data: usage limits, the machine sleeping, an
 API error). The cause is never read from the journal itself: `attempt_failed`
-(4.3) reads it from exactly one place, the last entry, not counting trailing attachment entries, of that attempt's own
+(4.3) reads it from exactly one place, the last user or assistant entry of that attempt's own
 transcript, never a wider window and never the attempt's first user prompt.
 A killed-and-restarted attempt has no terminal event of its
 own; its only trace is the next `started` for the same key. Unknown event
@@ -456,7 +456,7 @@ class MarkerHit:  # (v0.3, N1, 4.13.2)
                               # | 'tool_input_invalid' | 'structured_output_mismatch'
                               # | 'sandbox_write_denied' | 'shell_guard_block' | 'codex_unavailable'
                               # | 'classifier_unavailable' | 'git_not_repo'
-                              # | 'usage_limit_session' | 'usage_limit_weekly'
+                              # | 'usage_limit_session' | 'usage_limit_weekly' | 'usage_limit_5h'
                               # | 'machine_sleep' | 'api_error'
     producer: str            # 'harness_user' | 'harness_tool_notice' | 'command_output'
                               # | 'runtime_assistant' | 'codex_companion'
@@ -792,6 +792,9 @@ attempt and are not affected.
 | git_cwd_mismatch | minor | both | Bash tool_result carries the not-a-git-repository marker | count | R-GIT-CWD |
 | permission_denied (G7, v0.3.1) | minor | both | one finding per attempt, the main thread of a session included, that holds at least one anchored `permission_denied` hit (4.13.2): an `is_error` tool result whose text starts with a runtime denial sentence | count, auto_mode, user, permission_rule, safety_check | none |
 | missing_artifact | critical | both | first user message names an absolute path it must write and the path does not exist at scan time; outside allowed roots: info 'unverified' | paths, verified | R-ASSERT-ARTIFACT |
+| session_limit | major | session | only the main transcript: its last user or assistant entry is an assistant entry with an anchored, not-in-payload `usage_limit_session`, `usage_limit_weekly`, or `usage_limit_5h` hit on that same entry; any following user or assistant entry prevents it, including tool-use, tool-result, thinking-only, and empty entries; trailing system, metadata, and attachment entries do not count | count (always 1) | R-USAGE-LIMIT |
+| session_restarted | minor | session | only the main transcript: each anchored, not-in-payload `session_restarted` hit (4.13.2), the note Claude Code writes when it restarts a session whose process died; the newest tool call before each note with no result anywhere is counted as cut off | count, calls_cut_off | none |
+| send_undelivered | major/minor | session | only the main transcript: each SendMessage call to another session whose result was queued for an offline session (`success` true and the result's `message` ends with Claude Code's clause `it is offline right now \u2014 delivery is queued until that machine reconnects)`, `markers.SEND_OFFLINE_TAIL`, read from the result's full text by the reader, not a 4.13.2 marker hit), or failed (`success` false, or an `is_error` result) with no later delivered send; a send to a subagent (its 17-hex id in `to` or `recipient`, `recipient_kind` `agent`, or a `resumedAgentId` or `Message queued for delivery` result), a result of another shape and a call with no result are not counted; major when the session's last such send is one of them, minor otherwise | count, sent, queued_offline, failed | none |
 | attempt_failed | major/minor | both | a workflow attempt's `outcome` is `failed` (major when no later attempt of the key completed -- whether or not one was even tried; minor when a later attempt did complete); a session subagent's `return_state` is `reported_failed` (G1c, v0.3.1: one major finding, title `<label> failed: <cause phrase>`, `launch_result_failed` when a synchronous launch result decided it and `task_notification_failed` when a notification did, `retry_now` `unknown`, `reset_time` null, evidence the deciding result or notification `file:line`; `reported_killed` adds no finding) | cause, retry_now, reset_time | R-USAGE-LIMIT when cause is a usage limit |
 | claim_contradiction | major | workflow | a `completed` attempt's own dict `reported` reports a failure: `tests_failed`/`suite_failed` > 0 (`tests.failed` or `tests.failures` read as `tests_failed`), `ok`/`ready` false, `status` of exactly `failed`, `failure`, `error` or `errored` (`status_failed`: none of 722 real results here said so, or used the nested form), `blockers_count` > 0, or a set `report_path` absent on disk (a relative path is unverified, never counted; the path is checked only when the run ended at most 72 hours ago or its end time is unknown, since temp reports are cleaned up later); (G3, v0.3.1) or, when no tests, suite, ok, ready or blockers clause holds, a returned result whose top level carries a failure count of its own (`self_reported_failure`) or `blocked: true` (`self_reported_blocked`) | clauses, claims, and for the G3 clauses `self_reported_failure_counts`, `self_reported_blocked` | none |
 | workflow_failed (v0.3, N2, 4.13.3, implemented in N2) | major | workflow | the run's own `Lifecycle.terminal` is `failed` -- the harness itself reported this workflow failed, independent of whatever the journal says | none | none (section 9 names no rule for this detector) |
@@ -821,6 +824,9 @@ the "tests/ok/ready/blockers" row), `report_path_missing`, or (G3, v0.3.1)
 | id | inputs | rule |
 |---|---|---|
 | workflow_failed | terminal | `failed`: major |
+| session_limit | none | major |
+| session_restarted | none | minor |
+| send_undelivered | position | `final` (the last send to another session was not delivered): major; `non_final`: minor |
 | attempt_failed | recovered | `no`, `unknown`: major; `yes`: minor (a session subagent that reported failure passes `unknown`: major; `recovered` is never a metric) |
 | silent_retry | recovered, work_risk | `no`, `unknown` (any work_risk): major; `yes` with `present` or `unknown`: major; `yes` with `none`: minor |
 | mislabeled_kill | cause, silence, position | `parent_stop` or `human`, anything: info; a `short` or `unknown` silence, any cause, any position: info (the literal 4.13.4 row; N5 fix 1 reverses the N5b reading that let a non-final position override a short silence); `runtime` or `unattributed`, `long`, `final`: major; `runtime` or `unattributed`, `long`, `non_final`: minor |
@@ -927,7 +933,7 @@ or `being blocked`.
 Marker provenance (implemented in N1, 4.13.2): every "carries the ... marker"
 cell above (bash_backgrounded, bash_timeout, tool_json_error,
 structured_output_failure, codex_write_denied, classifier_unavailable,
-git_cwd_mismatch) and attempt_failed's four runtime causes plus its kill
+git_cwd_mismatch), session_limit's three usage-limit causes, and attempt_failed's five runtime causes plus its kill
 sentinel now name a canonical id in the marker registry (`markers.REGISTRY`),
 not a raw substring test. The detector fires only on an anchored,
 not-in-payload `MarkerHit` from the attempt's own `marker_hits` (never
@@ -954,8 +960,49 @@ it): an ordinary sentence that happens to quote a marker in passing ("I saw
 API Error: Server error mid-response in a log") must come back
 unattributed, never misattributed to that marker's cause. A usage-limit `reset_time` is captured only when the text starts with
 that marker, and is kept to at most 40 characters drawn from
-`[0-9A-Za-z:., ]`, anything else stripped, so a corrupted or unexpected
+`[0-9A-Za-z:., /_()-]`, anything else stripped, so a corrupted or unexpected
 remainder can never ride into the title or exported metrics unfiltered.
+
+`session_restarted` (field test 2026-11-18: a SIGKILLed worker that Claude Code restarted read
+CLEAN, and its one story, "1 Bash command timed out and moved to the background", was taken for
+the kill; measured on 2.1.328, the call the session was in has no result, then the note, then the
+same call again, which ran into its own 120 s timeout) emits one run-level finding per session:
+`session was restarted <n> time(s) after its process exited unexpectedly[; <k> <Bash|...> call(s)
+it was in has/have no result, and the session may have run it/them again]`, a tool name only when
+all cut calls share one of Claude Code's own, else `tool call`. Minor, so the verdict stays as the
+other findings make it, and the timeout story, which is the re-run's and true, stays beside it.
+
+`send_undelivered` (field entry 2026-11-19: a manager on one machine launched workers on another
+through ssh; each worker's report went to an offline session that had the manager's old name, and
+Claude Code accepted every one with `success` true, queued it, and said so only at the end of the
+result: `it is offline right now \u2014 delivery is queued until that machine reconnects)`; none of
+those 8 sends reached the manager, while all 11 sends whose result said only `delivery is not
+confirmed` did, so that clause is not read as a failure) emits one run-level finding per session:
+`<k> of <n> messages this session sent to other sessions was/were not delivered: <a> queued for a
+session that was offline, <b> failed and was/were not sent again[; its last message is one of
+them]`, `all <n> messages ...` when every one was lost, and `the one message this session sent to
+another session was not delivered: it was queued for a session that was offline` (or `it failed
+and was not sent again`) for a single send. A failed send is not counted when a later send was
+delivered (a retry, to any name: the worker found a route; one queued for an offline session is
+not delivered), and a queued one is counted even when a
+later send was delivered, since it still never arrived. Major when the last send is lost: the
+session's last report never reached anyone. Evidence is each lost send's result line with fixed
+words (`SendMessage result: queued for a session that was offline`, `SendMessage result: not
+sent`); no target name, summary or message words are printed, at any disclosure level. The
+offline clause is read only as the end of the result's `message`, since the summary before it is
+the agent's own words. Claude Code already showed the sender that result, so no live line tells
+the sender (4.14.6 rule 1); this finding is for whoever reads the session afterwards, on the
+machine that holds its transcript (4.14.5 says why the manager on another machine is not told).
+
+`session_limit` emits exactly one run-level finding (`agent_id` null) with
+`metrics` exactly `{"count": 1}` and rule `R-USAGE-LIMIT`. Its title is
+`session stopped on its <session|weekly|5-hour> usage limit, resets <time>, and did nothing after`.
+The reset clause is omitted when no cleaned reset time remains. Cleaning is the
+same `_clean_reset_time` rule as `attempt_failed`, including leading-whitespace
+handling and the 40-character bound. The detector inspects only `Run.main` of a
+session, never subagents or workflows. Severity is always major, so the verdict
+is `DEGRADED`. `attempt_failed` also accepts `usage_limit_5h`, with cause phrase
+`5-hour usage limit reached`, `retry_now` `no`, and the same reset cleaning.
 
 attempt_failed's title tail names three states, not two: no later attempt exists for the key at all ("the key was not retried",
 major); a later attempt exists but none of them completed ("retried, no
@@ -1557,7 +1604,8 @@ hits is in that agent's transcripts (4.3). The six run-wide ones
 `classifier_unavailable`, `git_cwd_mismatch`) have `agent_id` `None` when their hits span two or more agents, so
 no agent story claims the run's total.
 
-A finding with no `agent_id` (`wasted_time` always; `missing_artifact` when
+A finding with no `agent_id` (`session_limit` always, carrying its own title in the
+trailing `run` story; `wasted_time` always; `missing_artifact` when
 it names no attempt; a run-wide tooling finding whose hits span two or more agents) backs the one `run` story instead, its text simply
 every relevant finding's own (redacted) title joined into one paragraph.
 Info-severity findings never make a story unless `--verbose`; `wasted_time`
@@ -1601,17 +1649,22 @@ finding this way; see 5.3 for the `silenced` key it gains instead.
 `scan` (unit M3b) defaults to a triage view, not a full list:
 
 ```
+NEW ISSUES (<n> of <m> issues first seen in the last 7 days; all: agent-postmortem scan --issues)
+  <issue>  <severity>  first <date>, <r> run(s) in the last 7 days, none before
+    e.g. <run id>  <age> ago  <title>
 NEEDS ATTENTION (<k> of <N> runs)
   <run id>  <age>  <VERDICT>[ (INCOMPLETE)]  <one-line reason>
                    -> <next command>
   ...
 LIVE NOW (<n> of <N> runs)
-  <run id>  possibly live  <VERDICT>[ (INCOMPLETE)]  <next command>
+  <run id>  possibly live  <VERDICT>[ (INCOMPLETE)][; <k> background command(s) silent <q>]  <next command>
   ...
 LAST 7 DAYS   <w> workflow runs, <r> with retries, <t> wasted; <s> session runs, <i> subagents interrupted
 ALL TIME      <same shape>
   full list: agent-postmortem scan --all
 ```
+
+The NEW ISSUES group, and the one `ISSUES` line that stands in for it, is 4.15.4.
 
 **The caller's own runs (0.4 "no way to tell whose or which project's
 run it is").** A triage row's run id is followed by ` (this session)` for the session that
@@ -1625,7 +1678,19 @@ A run needs attention when any of (rules (a) to (d)): (a) it is `possibly live`
 (`Run.finished` false and the newest mtime among its own files is under
 `hooks_cli._UNKNOWN_QUIET_SECONDS`, 600s, old -- the best a cold scan can
 say about liveness without hook state) **(field milestone F, FB2: rule (a)
-alone no longer makes a candidate; such a run is listed under LIVE NOW, below)**;
+alone no longer makes a candidate; such a run is listed under LIVE NOW, below)**,
+and, for a session, some live process may hold it **(field test 2026-11-18: 19
+sessions stopped and removed minutes earlier read `possibly live`)**: every Claude
+Code process keeps `~/.claude/sessions/<pid>.json` naming its session (2.1.328:
+background, interactive and `claude -p` alike, checked live), so a session that no
+file with a live pid names, in a sessions folder beside the projects root that can
+be listed and holds at most 200 files, each readable as a record with a session id and
+a pid, has ended (`stalls.session_ended`, the folder read once per scan). With no such
+folder, more files, or one that cannot be read (it may be the session asked about),
+nothing changes. The same
+rule ends `run`'s `possibly running` on a session's header and on a subagent's END
+cell, and `status`'s RUNNING (4.14.4), since a subagent runs inside its session's
+process;
 (b) it ended within 72 hours with verdict FAILED or DEGRADED; (c) it ended
 within 72 hours and a killed, failed, or superseded attempt wrote a path;
 (d) its verdict is FAILED regardless of age. A possibly-live run is a NEEDS
@@ -1683,6 +1748,10 @@ attach <short>` or `claude logs <short>` from `--local` and `agent-postmortem st
 it. The caller's own workers come first of everything (`CLAUDE_CODE_SESSION_ID` names the caller,
 whose transcript holds its launches), the others after the stalled ones, and another session's
 blocked for over 3 days is one line: `<n> more blocked in other sessions for over 3 days:
+agent-postmortem status`, which counts in the header's `k` and `N` like a listed one (once: a
+session already a candidate keeps its row and is not counted again) and,
+since a field test read "NEEDS ATTENTION (0 of 190 runs)" over two workers blocked 4 days, names
+the oldest: `<n> more blocked in other sessions for over 3 days, the oldest for <age>:
 agent-postmortem status`. One that delivered waits on a decision and is not listed. It is read at
 scan time, regardless of `--since`, with the same `--here`, `--kind workflow`, `(also: ...)` and
 header rules as STALLED above. `scan --json` gains `blocked`, present only when one is listed:
@@ -1708,6 +1777,26 @@ are none. `--limit N` caps its lines too; when it shows fewer, the header ends `
 of <n>, use --limit N or --all for more` inside its parentheses (`LIVE NOW (<n> of
 <N> runs; showing <k> of <n>, use --limit N or --all for more)`). Scan's exit code,
 `--all`, and every total are unchanged.
+
+**A live session's silent background command (field report 2026-11-10: the per-call hook told a
+session `COMMAND <task> ... has written nothing for 2h`, and scan in the same turn listed it as
+`possibly live  CLEAN`).** For each possibly-live session run, scan reads its main transcript from
+where the live store left it (the store read once, only the main transcript's facts restored,
+nothing saved, no subagent transcript read) and counts the background commands 4.14.4's rules
+call silent or waiting on stdin, the same `stalls.command_state` the hook tells by. A session with
+more than 16 MB unread (`status._SCAN_READ_BYTES`; one with no store entry, a new inode, a
+shorter file or a moved fork boundary is read from its first byte, and the largest main transcript
+on the reference machine is 214 MB) is not read and says nothing, judged before the fork probe
+reads its head: a session the plugin runs in is read up to its last tool call. A LIVE NOW row with one
+reads `<run id>  possibly live  <VERDICT>; <k> background command(s) silent <q>[, waiting on
+stdin]  agent-postmortem status <run id>`, the STALLED row's words, and a possibly-live
+candidate's reason, a BLOCKED one's included, ends `; <k> background command(s) silent <q>`, its
+next command kept; a STALLED row already says it. Neither moves group: the session is in use and
+its hook has told it, and an interactive session's server is silent by design (why it is never
+STALLED). A session past LIVE NOW's 10 minutes is not read (a background one idle on it is STALLED,
+above). `scan --json` gains `silent_commands`, present only when a session has one: `{session,
+commands, waiting_on_stdin, silent_seconds, next_command}` per session, in row order. `--all` is the
+plain list and reads none. The exit code is unchanged (`tests/test_scan_silent_commands.py`).
 
 LAST 7 DAYS and ALL TIME are the same
 stratified totals `--all` prints, computed over a run's `ended_at` (or
@@ -1803,7 +1892,7 @@ never filtered by config.
 ### 4.8 CLI
 
 ```
-agent-postmortem scan   [--root PATH] [--since YYYY-MM-DD] [--kind workflow|session] [--here] [--all] [--limit N] [--json] [--no-cache] [--local | --raw | --no-redact]
+agent-postmortem scan   [--root PATH] [--since YYYY-MM-DD] [--kind workflow|session] [--here] [--all | --issues] [--limit N] [--json] [--no-cache] [--local | --raw | --no-redact]
 agent-postmortem run    [RUN_ID|PATH] [--here] [--root PATH] [--json] [--bug-report] [--observe] [--verbose] [--evidence] [--local | --raw | --no-redact]
 agent-postmortem rules  [--run <RUN_ID|PATH>] [--root PATH] [--all] [--show RULE_ID] [--json] [--local | --raw | --no-redact]
 agent-postmortem rules propose [--root PATH] [--since YYYY-MM-DD | --run <RUN_ID|PATH>] [--json] [--local | --raw | --no-redact]
@@ -1828,6 +1917,18 @@ key). 4.13.5 states what each level prints.
 
 `postmortem` remains as an alias console script. `RUN_ID` may be a prefix of
 either kind; ambiguity is an error listing the candidates.
+
+**`run` on a session that launched workers (field test 2026-11-18: a tower whose worker sat 4
+days on a permission prompt read `CLEAN` with nothing else; only `status` named it).** The text
+report gains one line after its two header lines when a background session this session launched
+(`MainFacts.workers`, from the live store's facts and the rest of the main transcript, at most 16
+MB of it unread, else no line) needs a person now, by the same rows as `status`'s BACKGROUND
+(4.14.4, reading the stall of each of its own jobs and of no other, and nothing when a moved fork
+boundary would make the read start again from line 1 past those 16 MB): `WORKERS  this session
+launched <n> background session(s); <k> is/are blocked[, <j>
+waiting on a tool call][, <s> stalled][, <f> failed] now, [the oldest ]for <age>: agent-postmortem
+status <sid>`. The verdict is unchanged: it judges the session's own work. Nothing is written, and
+`--json` keeps its shape.
 
 **(v0.3, N6)** `RUN_ID` resolution for `run`, `rescue plan`, `rescue status`,
 and `rules --run` (one shared resolver) takes these forms, checked in this
@@ -2747,8 +2848,8 @@ LIMIT  <hours>h reached; run not finished.
   not there yet.
 - `FAILED`: fires on a journal `failed` event. The cause phrase is read from
   exactly the same place `attempt_failed` reads it (4.3): the failed
-  attempt's own final transcript entry (4.13.2: the last entry whose `type` is not
-  `attachment`, found by the same `final_event` helper), never a wider window; `cause not
+  attempt's own final transcript entry (4.13.2: the last user or assistant entry,
+  found by the same `final_event` helper), never a wider window; `cause not
   recorded` when nothing there is attributable (this does not, on its own,
   delay emission or count as a reason to retry -- only the rate limit does,
   per F10 below). Unlike the `attempt_failed` detector's own title, this
@@ -3785,16 +3886,24 @@ excludes.
 | `shell_guard_block` | `codex_companion` | a `tool_result` paired to a `Bash` tool_use whose command runs codex as a program | some line matches `SHELL_GUARD_BLOCK_REGEX` from its first character |
 | `codex_unavailable` | `codex_companion` | a `tool_result` paired to a `Bash` tool_use whose command runs codex as a program (4.3) or names `codex-companion.mjs` (the same shape as `shell_guard_block`; no assistant or user shape) | some line of the flattened text starts with `Codex CLI is not installed or is missing required runtime support`; the same sentence inside a line, or in an assistant entry or in the output of another command, is not a hit |
 | `permission_denied` (G7, v0.3.1) | `harness_tool_notice` | a `tool_result` block with `is_error` true, paired to any tool (a result without `is_error` true yields no hit, not even a negative one) | the flattened text starts with exactly one of the four sentences below; no wrapper is accepted |
-| `usage_limit_session`, `usage_limit_weekly` | `runtime_assistant` | the attempt's own final transcript entry, an `assistant` entry | the flattened text starts with the marker string |
+| `usage_limit_session`, `usage_limit_weekly`, `usage_limit_5h` | `runtime_assistant` | the attempt's own final transcript entry, an `assistant` entry | the flattened text starts with the marker string |
 | `machine_sleep`, `api_error` | `runtime_assistant` | same | the flattened text starts with the marker string |
+| `session_restarted` | `harness_user` | a `user` entry (2.1.328 writes it with `isMeta: true`, which the reader does not keep) | the flattened text starts with `Continue from where you left off. Note: this session was automatically restarted after its process exited unexpectedly` |
 
-The attempt's own final transcript entry is its last entry whose `type` is not
-exactly `attachment`. Trailing `attachment` entries (any `attachment.type`) do
-not count: since Claude Code 2.1.305 a configured SubagentStop hook makes a
-subagent transcript end with an `attachment` entry of type `hook_success` after
-the final `assistant` entry (163 of 205 such transcripts measured on 2.1.305 to
-2.1.312). Any other entry type after the `assistant` entry, `user` and `system`
-included, still makes it not final.
+The attempt's own final transcript entry is its last entry whose `type` is
+`user` or `assistant`. This is an entry-level decision: assistant tool-use and
+thinking-only entries, user tool-result entries, and empty conversational entries
+all count. Empty entries retain a blank `unknown` Event so `final_event` and the
+reader's marker anchoring agree. Trailing `attachment`, `system`, and metadata
+entries do not count. Since Claude Code 2.1.305 a configured SubagentStop hook can
+append an `attachment` of type `hook_success` after the final assistant message.
+A later user or assistant entry prevents the earlier message from being final.
+This shared rule applies to `attempt_failed`, `session_limit`, and watch.
+
+The exact usage-limit prefixes, including the space after `resets`, are
+`You've hit your session limit · resets `, `You've hit your weekly limit · resets `,
+and `You've hit your 5-hour limit · resets `. No unretained API-error metadata
+is used as a fallback for unknown text.
 
 Negative hits (`anchored = false`) are kept for diagnostics and are never
 evidence. Detectors consume a `MarkerHit` only when `anchored and not
@@ -4122,6 +4231,7 @@ cited where it applies.
 | Detector | Rule |
 |---|---|
 | `workflow_failed` | `terminal failed`: major |
+| `session_limit` | major, with no severity inputs |
 | `attempt_failed` | `recovered no` or `unknown`: major; `recovered yes`: minor (a reported failure of a session subagent: `recovered unknown`, major) |
 | `silent_retry` | `recovered no` or `unknown`: major; `recovered yes` and `work_risk present` or `unknown`: major; `recovered yes` and `work_risk none`: minor |
 | `mislabeled_kill` | cause `runtime` or `unattributed` with silence >= 300 s (the existing 4.4 rule) and the attempt is the key's last attempt: major; the same cause and a long silence on a non-final attempt: minor (`silent_retry` carries the loss); `parent_stop`, `human`, or a short or unknown silence: info at any position (position never lifts a short or unknown silence above info; N5 fix 1) |
@@ -5011,8 +5121,9 @@ live store, built from the same incremental reads as `watch --session` and from 
 load:
 
 ```
-STATUS  session <sid>: <n> subagents (<r> running, <k> returned, <x> interrupted, <f> failed[, <w> waiting on their own background work])
+STATUS  session <sid>: <n> subagents (<r> running, <k> returned, <x> interrupted, <f> failed[, <w> waiting on their own background work][, <u> with no return])
   RUNNING      <agent>  [quiet <q>]  [in <built-in tool>]  [edited <e> files]
+  NO RETURN    <agent>  its session is not running  [edited <e> files]
   INTERRUPTED  <agent>  <age> ago; <nothing in this session stopped it | stopped by this session | interrupted together with the session>; <p> paths changed
                -> agent-postmortem run <sid>
   FAILED       <agent>  <native cause>; <p> paths changed
@@ -5489,9 +5600,130 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
     `approve message from ...`, `approve a tool`, `approve mcp__...`, `approve <Capitalized display
     name of at most two words>`, `... (MCP)`; a misreading says "waiting for an answer", whose next
     step still helps. `done` is `delivered`, `failed`
-    is `failed`, `stopped` says nothing (someone chose it), `working` says nothing unless STALLED
+    is `failed`, `working` says nothing unless STALLED
     (4.14.4) or waiting on a tool call, below. Age is the job file's mtime, which does not move while a
     worker sits blocked.
+  - **Stopped, crashed, gone** (field test 2026-11-18: a worker stopped by a person and one whose
+    process was SIGKILLed and restarted left the manager hearing nothing). `stopped` is told
+    (`stopped-outside`) only when the worker had not ended (the identity last told or recorded is not
+    `delivered`, `delivered-waiting`, `failed`, `stopped` or `gone`) and no `claude stop` or `claude rm`
+    of this session named it, by short id, launch name or job name, proven later than the end of the
+    worker's own launching call (a name can be reused, and a stop in that same call or with no time
+    proves nothing): `MainFacts.worker_stops`, target to time, from
+    each Bash call's segments whose command word is `claude` (an echo, a grep or a quoted mention names
+    none), the newest 128, plus the hook's own payload, which the transcript may not hold yet, except
+    for a worker that payload's own call launched (a stop in that call is no stop of it, whenever the
+    hook runs). A stated
+    limit: a job renamed after its launch and removed by the new name is told as gone by someone else,
+    since its name went with its file (a guess by time once hid another worker's removal). A stop
+    by one of this session's subagents is told, since only the main transcript is read. Facts cached
+    before this build hold no stops, with no facts version bump: a stop this session made before the
+    install and not yet seen by any check reads once as someone else's. A stop on a prompt reads as
+    a stop. Measured on 2.1.328 on a SIGKILLed worker: its job read `crashed / idle` for about 10 s,
+    then `resuming / active`, `running / idle` (about 2 minutes) and `working / active` under a new
+    pid, and its transcript gained a meta user entry "... this session was automatically restarted
+    after its process exited unexpectedly ..."; a fresh launch and a worker resumed by a message showed
+    none of those three words. `crashed` is class `crashed`, told once; the restart's own words say
+    nothing alone, since their meaning elsewhere is unknown, but they stay in the identity while the
+    job reads working (`resuming/working/`; a prompt keeps `blocked` and its digest), so the gate opens
+    for them, and a job that reads `resuming` or `running` with no crash told is read for that note in
+    the last 256 KB of its own transcript (`workers.restarted_since`, a regular file only, the note's
+    own meta entry, timestamped after the worker's launch less 5 s and less than a day ago), so the
+    10 s a check can miss still come to light, aged from the note. Counting from the last look lost
+    notes: the gate moves a job's signature on without this read. A job that reads `working` at the
+    first look after one that read a restart word is read for the note too (whole-release review: a
+    look at `resuming` before the note and the next at `working` both said nothing); the pending read
+    is the last look's identity, so it lasts that one look, and a note written only after the job
+    reads `working` again is not seen (a stated limit; measured, the note came about 14 s after the
+    kill, well before `working`). The
+    store keeps when each crash was told (`worker_restarts`); a note within 10 minutes after it is
+    that crash's, so one note is told once however often the job file changes, and a second crash
+    in those 10 minutes is told only if its `crashed` state is seen. A job
+    file that disappears while the last look found the worker live (`working`, `blocked`, `crashed`,
+    `running`, `resuming`) is `gone`, told once when no `claude rm` or `claude stop` of this session
+    named it, and read again at later checks until its line was told, when several did not fit at once; a missing jobs folder is a moved or cleared configuration and says nothing. The idle
+    watcher keeps watching a restarting worker, and a crash unchanged for 72 h is settled, as a told
+    block is.
+  - **A worker message this session never got.** A linked worker can finish its turn after
+    SendMessage failed, or after a name reached a different session. Only that worker's own
+    main transcript is read, located by the job's `sessionId` under the projects root, and
+    only a regular file. The manager's identity comes from its own live pid file under
+    `sessions`, whose `sessionId` matches this session; neither a job's bridge id nor another
+    session's record identifies the manager. With no such file or no manager name, nothing is
+    consumed or told. The same name, with an optional trailing ` [ref]`, is this session; names
+    with the same base after removing the ref and a trailing ` (digits)` are addressed to it
+    too. Its current `uds:<messagingSocketPath>` and `bridge:<bridgeSessionId>` and the newest
+    16 distinct addresses earlier observed by a full check count too. Addresses from before
+    installation that no check observed are unknown.
+    An assistant SendMessage tool use, with `input.to`, `input.message` and its own timestamp,
+    pairs with the matching user tool result. A use whose input marks a subagent (`recipient_kind`
+    `agent`, or a 17-hex `recipient`) and a result in a subagent's resume or queued shape
+    (`resumedAgentId`, `Message queued for delivery`) are no send to a session and change nothing,
+    whatever `to` says. A JSON result with boolean `success: false`, or
+    `is_error`, means failure, and so does a `success: true` result whose `message` ends with
+    Claude Code's offline clause (`it is offline right now \u2014 delivery is queued until that
+    machine reconnects)`, 2026-11-19): a send to this session's exact name that Claude Code
+    queued for an offline session of that name never reached this running session. Text
+    content lists are read as text. A later successful send to the current manager in the same
+    read suppresses the earlier failure, by tool-use order even when results arrive in another
+    order; a queued one does not. When a read ends with a send made before the latest success
+    still waiting for its result, that success's order stays in the store and suppresses the
+    send's failure when its result comes in a later read; it is dropped once no send made
+    before it waits. A read goes on in 4 MB parts, one per check, to the end of
+    the transcript: a failure found before the end is held, with the latest success carried
+    from part to part, and is told only when the read reaches the end or can go no further (a
+    line too long to read, a partial final line, a transcript that is gone). Otherwise the line
+    is exactly
+    `WORKER <name> (<short>) sent this session a message <age> ago that was not delivered
+    (<reason>), and none after it: claude attach <short>`. Reasons are fixed: `no session of
+    that name was reachable` for `No agent named X is reachable`; `the name matched more than
+    one session` for `N agents are named X`; `its address was gone` for a failed uds send with
+    ENOENT; `it was queued for an offline session of that name` for the offline clause;
+    otherwise `the delivery failed`, including HTTP 409. A successful send to a plain
+    name with the same base but a different normalized name reads
+    `WORKER <name> (<short>) sent a message <age> ago to another session named like this one,
+    not to this session, so this session never got it: claude logs <short>`. `main`, agent ids,
+    uds and bridge addresses are not plain names, after removing any trailing ref. These
+    exclusions apply only to successful sends: a failed send still matches the manager by
+    exact or same-base name. A successful send to a known old address
+    has the same line with `to an old address of this session`. Successful current names,
+    current addresses and unrelated targets say nothing. Age comes from the tool-use timestamp
+    through `workers.age_text`. Only fixed words, the sanitized launch name and the worker's
+    short id are printed; message text, target, result, summary, detail and needs previews are
+    never printed at any disclosure level.
+    Each full worker check queues workers whose job identity changed. A `sessionId` change also
+    opens the gate, since it changes which transcript belongs to that job. A send during a turn
+    is read at the next worker state change; the fast gate does not stat worker transcripts.
+    A job removed while live is such a change: the transcript outlives it, and the checks that
+    find it `gone` queue it under the session its cursor holds, so a send just before the
+    removal is still read and told.
+    Deferred scans and unshown notices keep both channels checking even with unchanged job
+    identities. Under the shared claim lock, one queued worker is read, rotating the remainder,
+    within the call's remaining time budget and at most 4 MB of added bytes. Reads process whole
+    lines only. A line larger than 4 MB cannot be inspected; its cursor stays put until the next
+    state change, without keeping an unchanged gate or watcher busy. A partial final line likewise
+    waits for the next state change. At first look the cursor starts at EOF unless the worker was
+    launched within 5 minutes, when it starts at byte 0 and ignores sends older than 24 hours.
+    A worker with no recorded `sessionId`, or with no cursor while the manager is named (a gate or
+    store from before 0.6.0, or a check killed before its write), counts as changed: a gate with
+    no `worker_sessions` opens once, and the full check parses that job instead of passing it as
+    unchanged, so its first look comes then and not after its next send.
+    Inode replacement and shrinking reset it to 0. Unmatched uses retain only their digest,
+    timestamp, order and destination fingerprints across reads, so a result past the 4 MB
+    boundary is still paired. Unshown sends hold the committed cursor at their result line and
+    keep the minimal matching use metadata; a held failure is kept in the store instead, so the
+    read can go on past it. The 400-character budget and the watcher's ownership
+    and cooldown rules apply. Keys `send:<short>:<tool-use-id digest>` use `claim_deliveries`
+    with the endings, commands and worker lines, so a watcher and a per-call hook cannot tell
+    the same send twice. Cursor reads and writes rebase inside that lock and do not rewind a
+    newer concurrent read (`tests/test_worker_sends.py`). A send whose result never comes (an interrupted call) is kept at most a day, and at most 64 per worker, the newest.
+    Only workers on this machine are seen. A worker launched on another machine (`ssh <host>
+    claude --bg ...`) has its job file and transcript there, and a command that runs `ssh` is not
+    read as a launch, so this session is told nothing about it, its sends included (field entry
+    2026-11-19). Telling it would mean reading another machine's logs from a hook, which this
+    tool does not do. On that machine, `run` and `scan` read the worker's session like any other,
+    and `send_undelivered` (4.3) names the reports that were queued for an offline session or
+    failed.
   - **A tool call with no result.** A worker stuck on something outside Claude Code, such as a dialog or a
     prompt a tool opened, looks idle with no error. Measured on real workers: a foreground call reads
     `working / active` with no `needs` until Claude Code moves it to the background, a Bash call at its
@@ -5537,7 +5769,12 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
     `WORKER <name> (<short>) blocked <age>: waiting for a permission approval (approve <tool>). A
     person must approve it: claude attach <short>`; `... waiting for an answer. Reply with
     SendMessage, or: claude attach <short>`; `... stopped on an API error: claude logs <short>`;
-    `WORKER <name> (<short>) failed <age> ago: claude logs <short>`; `WORKER <name> (<short>)
+    `WORKER <name> (<short>) failed <age> ago: claude logs <short>`; `WORKER <name> (<short>) was
+    stopped <age> ago before it finished, not by a claude stop this session ran: claude logs
+    <short>`; `WORKER <name> (<short>) exited unexpectedly <age> ago. Claude Code restarts such a
+    worker by itself, and it may run its last step again: claude logs <short>`; `WORKER <name>
+    (<short>) is gone: its job was removed before it finished, not by a claude rm this session ran.
+    Nothing more will come from it; relaunch it if the work is still needed`; `WORKER <name> (<short>)
     stalled: idle <age> on a background command that waits on stdin, and nothing will wake it:
     claude attach <short>`; with no wait on stdin, since only the command's own files are seen,
     `WORKER <name> (<short>) idle <age>: its background command's output has not changed. It may
@@ -5556,7 +5793,7 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
     check only if the identity changed, so a working worker's every `updatedAt` costs one small
     parse and no full check. What the gate parsed it passes on, and the full check, with the same
     limit and order, goes on from there. A stat that fails keeps the row, a removed job says
-    nothing, a file that cannot be read gives up its place until it changes, and the row of a job
+    nothing unless its row was live (`gone`, above), a file that cannot be read gives up its place until it changes, and the row of a job
     that appeared while the transcript lags behind its launch waits for the launch to show. The
     table holds at most 128 rows, as the facts do. `recheck_at` also covers the 30-minute stall clock of a
     working worker, and the full check reads at most one such session per call, under the call's
@@ -5592,9 +5829,9 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
     late carries its own earlier time; the next Stop starts the next watcher), its parent is
     gone, a newer watcher owns the session (a token in the session's record, checked at every
     poll and inside the claim; one that was slow to start never takes the place of a watcher that
-    started after it), or nothing is left to watch: no worker working or blocked (a
-    blocked one already told and older than 72 h does not count) and no untold command that can
-    still go silent.
+    started after it), or nothing is left to watch: no worker working, blocked or restarting
+    (a blocked or crashed one already told and unchanged for 72 h does not count) and no untold
+    command that can still go silent.
   - The worst failure is money, a session woken over and over, so the rule is the opposite of
     this section's "a repeat beats a lost line": `claim_deliveries(strict=True)`, so a claim that
     cannot be written wakes nothing and the line waits; at most one wake per session per 5 minutes
@@ -5673,6 +5910,9 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
    approving a prompt is the only action that helps, and which the tool itself never runs.
 7. A worker's states are native facts, and rule 1 does not stop them: nothing native reaches the
    session that launched it. Each is told once per change, by the same claim in both channels.
+   An addressed SendMessage failure or successful delivery to a different or old destination
+   is also a fact that never reached this session. It has its own per-send key, not the worker
+   state identity; message previews are excluded at every disclosure level.
 
 ### 4.14.7 `subagentStatusLine`
 
@@ -5718,8 +5958,43 @@ and for a subagent transcript a bounded read (4.14.5) left unread,
 ids and their synchronous results (4.14.3, nested children) and a `sub_facts_version`,
 `live.SUB_FACTS_VERSION` (3, 0.4; 2 kept a result whose present agent id was not one), and an
 entry of another version, or with none, is read again from byte 0. Per session: reported event keys, the first-look baseline and the rule it was
-taken under (`baseline_rule`, 4.14.5), the hint flag, the watch pid. Entries older than 7 days are pruned on write. Like `state.json`
+taken under (`baseline_rule`, 4.14.5), the hint flag, the watch pid; `worker_sends` per short id
+keeps `sessionId`, `inode`, `offset`, bounded-read end, launch time, sanitized name, unmatched
+send metadata and unshown fixed-word notices; `worker_send_pending` keeps read rotation, and
+`worker_send_addresses` the newest 16 observed manager addresses. These fields are read and
+written under the delivery claim lock, like `worker_restarts`. Message text and raw targets
+are never stored in send metadata. Entries older than 7 days are pruned on write. Like `state.json`
 it may hold raw locators and is never printed.
+
+**The worker events log (field test 2026-11-18: "history cannot show blocked or stopped
+workers"; built on the manager's decision of that day).** The live store keeps a worker's last
+state only and a job file goes with its job, so a worker blocked 6 hours and then removed left
+nothing to read. `events.py`: every worker state change the per-call hook or the idle watcher
+records in the store (told or recorded quietly, the same set `workers.save_told` writes) is also
+appended, in the same locked write, to `<state dir>/worker-events/events.jsonl`, one line per change:
+`{t, since, launcher, short, session, state, class, label}`: when it was seen, since when the job
+file said it (its mtime; the time seen for a gone one), the launching session's id, the worker's
+short id and session id (for a gone one, the log's own last row for it), the state word, the class
+(4.14.5) and a permission's label, the tool name the hook line prints too. Never the worker's own
+words: no `needs`, `detail`, result, name or message. The folder is 0700 and the file 0600, written
+only through `state.append_private_bytes` (one O_APPEND write relative to the verified folder) and
+rewritten through `state.write_private_bytes`; past 5 MB, or once its first line is over 30 days
+old, it is rewritten with the lines of the last 30 days, the newest kept, in half the size. A log
+that cannot be written writes nothing and fails no hook; it is opened O_NONBLOCK, so a FIFO in its
+place cannot hold the store's lock; and a claim that falls back to a record it cannot save (4.14.6)
+logs nothing, so no line is written outside the lock (a commit that fails after the log was
+written leaves one row the next call repeats, which reads as one state). Read back two ways, at every level in
+fixed words, by `events.words` (at most 3 troubles, newest last: `blocked 6h, 06:41-12:41Z,
+waiting for a permission approval (approve Bash); stopped before it finished at 12:45Z`, a
+permission's label from `--local`, as `status` shows it): `run` on a worker's own session prints `HISTORY  as a background
+session: <words>; seen by the plugin` after its header lines (and after a WORKERS line, 4.8), and
+`status` on a launching session prints a `HISTORY` row per worker it launched with trouble in the
+last day (a blocked or stalled span that began earlier counts whole, from the log's own rows; a
+stopped, gone, crashed or failed ending counts only when it happened in the last day), except one still in
+that trouble (BACKGROUND lists it): the short id from `--local`, the
+worker's session alias at the default level; `--json` gains `history` (`short` from `--local`,
+`session_id` at `--raw`). A worker launched by a session without the plugin, or before this build,
+has no rows: a stated limit.
 
 ### 4.14.9 Scan performance (closes 4.13.7 step 3)
 
@@ -5758,7 +6033,7 @@ triage footer said `ALL TIME` under `--since`.
    (`cli._scan_facts`: ids, kind, project, start and end, counts, `Run.finished`, the
    lifecycle terminal, the shown verdict and top detector, the attention reason, whether the
    risk population wrote a path, paths at risk, wasted seconds, totals contributions,
-   per-detector counts, skipped lines and files), and the row, the NEEDS ATTENTION candidate
+   per-detector counts, skipped lines and files, and the issue facts of 4.15.7), and the row, the NEEDS ATTENTION candidate
    (`report.attention_candidate_from`, `attention_command_from`, `attention_sort_key_from`,
    which the Run-based functions now call), the LIVE NOW entry and the totals are built from
    those facts and the clock by `cli._scan_entry`, whether the facts came from a load or from
@@ -5899,7 +6174,10 @@ job files and they are not a published format. `doctor` runs `claude agents --js
 stdin closed and a 10 s limit, the only program it starts; `--test-alert` does not run it and no hook
 does, so 4.14.5 stays on job files (160 MB and 0.18 s each, measured 2026-11-05 with 110 sessions
 listed). For each row with an `id` it compares the row's `state` with `workers.effective_state` of that
-job file, passing over a file changed in the last 5 s. A row reading `working` over a job reading `done`
+job file, passing over a file changed in the last 5 s and a job whose session now runs live as `interactive`:
+resumed in a terminal, its file stopped changing with `tempo` frozen, so it says nothing of the format. A pid
+reused by another process reads as live, as in 4.14.4, and leaves that one job uncompared; a format change
+shows on the others. A row reading `working` over a job reading `done`
 with `inFlight.tasks` above 0 agrees: the worker's turn ended and something it started will wake it (the
 one difference in 101 real sessions, a worker on its own cron). All the same is `OK`. A difference, a
 missing job file or an unreadable one (a pipe, one nested too deep) is `WARN`, with the count, and the
@@ -5932,6 +6210,160 @@ a person pointing the plugin at a local build (the maintainer's `bin/agent-postm
 the first time the versions differed. uv's entry points for a CLI it installed there link inside
 the data directory and are upgraded as before (`tests/test_live_plugin.py`). The installed plugin
 copy runs its own run.sh, so the guard takes effect once the plugin is refreshed.
+
+## 4.15 Issue view (0.6, branch `live`; approved 2026-11-20)
+
+`scan` answers per run. The issue view answers across runs: which problem keeps coming back,
+since when, in how many runs, and which ones are new this week. On the reference machine (437
+runs from 2026-08-31, read 2026-11-20) the findings fall into 26 groups, 21 of them minor or
+worse. It is counting over the findings the detectors already produce: no model, no sampling, no
+experiment, no clustering of free text.
+
+### 4.15.1 Issue key
+
+An issue is a `(detector, signature)` pair. The signature comes from a closed vocabulary per
+detector, never from a title, a path, a command or a tool name, so it is safe to print at every
+level and stable across runs and builds:
+
+| Detector | Signature | Vocabulary |
+|---|---|---|
+| `attempt_failed` | `metrics.cause` | `usage_limit_session`, `usage_limit_weekly`, `usage_limit_5h`, `machine_sleep`, `api_error`, `interrupted`, `unattributed`, `launch_result_failed`, `task_notification_failed` |
+| `mislabeled_kill` | `metrics.cause` | `severity.VOCAB["cause"]` |
+| `claim_contradiction` | the first of `metrics.clauses` (the detector's own order) | `severity.VOCAB["clause"]` |
+| `codex_write_denied` | the first of `metrics.marker` (sorted) | the marker ids that detector matches |
+| `permission_denied` | the kind with the most denials, ties in the detector's kind order | `permission_denied._KINDS` keys |
+| every other detector | none: the detector is the issue | -- |
+
+A value outside the vocabulary (a cause a later build adds, a malformed metric) is `other`, so it
+is grouped and never printed raw. An issue prints as `<detector>` or `<detector> (<signature>)`.
+
+Which findings form issues: the shown findings of each run (a silenced detector forms none, 4.10)
+of severity minor, major or critical. An info finding never does, the same rule as the top
+detector (4.7): `wasted_time` is info on every run (437 of 437) and would be the largest issue
+of every machine.
+
+### 4.15.2 When a finding happened
+
+A session can run for days: on the reference machine, dating each finding by its run's start
+placed every group's runs outside the last 7 days, including a session that hit a lost send
+this week. A finding is dated by every transcript event its evidence lines name (`path:line`,
+matched against the run's own events), so a session's one `send_undelivered` finding over a send
+lost 9 days ago and one lost yesterday counts in both windows. With no evidence line matching an
+event that has a timestamp, the finding takes the last timestamp of the attempt or the session
+main thread its `agent_id` names, else the run's `started_at`. A finding with none of these counts in `runs` and is never
+anyone's first seen, last seen or window member, the same as an undated run in `rules propose`
+(9).
+
+### 4.15.3 What an issue shows
+
+Over the runs the scan kept (`--since`, `--kind` and `--here` apply first, as for every group):
+
+- `first seen` and `last seen`: the earliest and latest finding date.
+- `runs`: distinct runs holding at least one of its findings; `findings`: how many there are.
+- `severity`: the worst one among its findings.
+- the change over 7 days: distinct runs with a finding dated in the last 7 days (`now - 7d`
+  inclusive, and anything later), and in the 7 days before that (`now - 14d` inclusive to
+  `now - 7d`). The last window has no upper bound: `now` is read when the scan starts, and a live
+  session can append while a cold scan reads it (87 s on the reference machine), so a date after
+  `now` is recent, never dropped.
+- `new`: first seen in the last 7 days, and the logs read reach back further: the earliest
+  start among the kept runs is before `now - 7d`. With less history (a new machine, or a
+  `--since` inside the last 7 days) nothing is called new, and the view says why.
+- one example: its latest finding, by its latest date (ties: the smaller run id), with the run
+  id, how long ago, and the title as `run` prints it (`report._finding_title`), after the names
+  `run` registers first: every label of the run's attempts and agents that the title holds (a
+  retry renamed after its first attempt keeps the agent's first label in its title), `agent-N`
+  at share and the real label from `--local`, and the path a structured title names, registered
+  from its attempt's working directory as `run` registers a report path, so even a `/tmp` path
+  is `path-N` at share.
+
+First seen is bounded by what is still on disk: Claude Code deletes old transcripts
+(`cleanupPeriodDays`), so a problem that last happened before the oldest kept run reads as new
+when it returns. The view prints where the logs start, so a reader can tell.
+
+Order: new first; then severity (critical, major, minor); then runs in the last 7 days,
+descending; then all runs, descending; then detector and signature.
+
+### 4.15.4 At the top of `scan`
+
+The default triage view opens with the new issues, before NEEDS ATTENTION:
+
+```
+NEW ISSUES (<n> of <m> issues first seen in the last 7 days; all: agent-postmortem scan --issues)
+  <issue>  <severity>  first <date>, <r> run(s) in the last 7 days, none before
+    e.g. <run id>  <age> ago  <title>
+```
+
+A count of one reads in the singular (`1 of 1 issue`, `1 run`). At most 3 are listed, to keep
+the default output within about 25 lines (4.7); with more, the
+header reads `(<n> of <m> issues first seen in the last 7 days; showing 3; all: agent-postmortem
+scan --issues)`. With no new issue the group is one line, `ISSUES  <m>, none first seen in the
+last 7 days: agent-postmortem scan --issues`, and with too little history `ISSUES  <m>; none called
+new, since the logs start <date>, under 7 days ago: agent-postmortem scan --issues`; with no issue at
+all it is absent. `--all` prints no issue group: it is the plain list. `scan --json` gains
+`new_issues` (4.15.6), present only when an issue is new; every other scan document keeps its
+shape. The exit code is unchanged.
+
+### 4.15.5 `scan --issues`
+
+Every issue, in the order above, at most `--limit` (default 10), with the same filters, cache,
+skipped-lines line and exit code as `scan`. `--issues` and `--all` together are a usage error
+(exit 1).
+
+```
+ISSUES (<m> across <N> runs, logs from <date>; <n> new: first seen in the last 7 days)
+  NEW  <issue>  <severity>  first <date>, last <date>, <r> run(s), <f> finding(s)
+    last 7 days: <a> run(s); the 7 days before: <b>
+    e.g. <run id>  <age> ago  <title>
+  ...
+  an example's run: agent-postmortem run <run id>
+```
+
+`NEW  ` marks a new issue and is absent on the others. A truncated list says so in its header
+(`; showing <k>, use --limit N for more`). With no issue: `ISSUES (0 across <N> runs)` and
+`  no finding of minor severity or worse`. With too little history the header's last clause is
+`none called new: the logs start <date>, under 7 days ago`.
+
+### 4.15.6 JSON
+
+`scan --issues --json`: `{"schema": 3, "disclosure", "document": "issues", "logs_from":
+"YYYY-MM-DD"|null, "history_before_window": bool, "issues": [entry]}`, every issue, not limited.
+`scan --json`'s `new_issues` holds the new entries in the same shape. An entry:
+
+| Key | Type | Notes |
+|---|---|---|
+| `detector` | str | detector id |
+| `signature` | str or null | 4.15.1 vocabulary, or `other`; null when the detector has none |
+| `severity` | str | `critical`\|`major`\|`minor` |
+| `new` | bool | 4.15.3 |
+| `first_seen`, `last_seen` | str or null | ISO 8601 UTC; null when no finding could be dated |
+| `runs`, `findings` | int | -- |
+| `runs_last_7_days`, `runs_previous_7_days` | int | -- |
+| `example` | object | `{"run_id", "at", "title"}`: `at` ISO 8601 or null; `title` as `run --json` renders a finding title at this level |
+
+### 4.15.7 Facts and cache
+
+`cli._scan_facts` gains `issues`: per issue key present in the run, `{detector, signature,
+severity, findings, dates, example}`. `severity` is the worst in the run, `findings` the count,
+`dates` every finding date of the key (ISO 8601, converted to UTC, sorted, without repeats; an
+undated finding adds none), and `example` the run's latest finding of the key as `{at, title,
+template, path, path_base, labels}` (`template` and `path` from `title_parts`, null when the title
+names no path; `path_base` the working directory its attempt or main thread recorded; `labels`
+the run's labels the title holds). The title is
+stored raw, like `attention_reason`, and goes through the redactor only when printed.
+`_SCAN_CACHE_SCHEMA` goes from 2 to 3, so the first scan after the upgrade analyzes every run
+once. The windows and `new` depend on the clock, so they are computed from the stored dates on
+every read, never stored, and a warm scan prints exactly what a cold one prints, issue groups
+included (4.14.9's test).
+
+### 4.15.8 Not built
+
+Alerts for a new issue through the hooks (the hooks tell about this session's own workers, 4.14);
+sampling and experiments (5 to 10 runs a day, every one readable, card item 3); grouping by title
+text; an issue's state (open, fixed, ignored), which would need a write the tool does not make.
+`trend` keeps its ISO-week counts per detector and `rules propose` its 3-runs-on-2-days rule; the
+issue view reads the same run cache both read (4.14.9, 9) and counts the same way (a run counts
+once per window however many findings it holds; a run with no date counts in `runs` only).
 
 ## 5. Privacy
 
@@ -6959,7 +7391,14 @@ finding_id: str, silenced: bool}`. `severity` is one of
 value's own vocabulary for a future observer, 4.13.4, but no v0.3 detector
 produces it). `agent_id` here follows the same alias transform as the
 `attempts[]` entry's own `agent_id`; `evidence` and `metrics` through the
-plain Redactor (5.3).
+plain Redactor (5.3). `session_limit` is a detector id in this shape, with
+`agent_id` null and `metrics` exactly `{"count": 1}`. `attempt_failed.metrics.cause`
+accepts `usage_limit_5h` alongside `usage_limit_session`, `usage_limit_weekly`,
+`machine_sleep`, `api_error`, `interrupted`, `unattributed`, `launch_result_failed`,
+and `task_notification_failed`. `retry_now` remains `yes`, `no`, or `unknown`;
+`reset_time` remains a cleaned string or null. Default evidence contains the
+aliased session `file:line` and the anchored usage-limit marker code, never an
+excerpt. Both detectors use the same disclosure and redaction paths.
 
 **`scan --json`:**
 
@@ -6969,6 +7408,7 @@ plain Redactor (5.3).
 | `disclosure` | str | `share`\|`local`\|`raw` | no | none |
 | `rows` | array | below | no (`[]` allowed) | -- |
 | `totals` | object | `{workflow, session, findings_per_detector}`, 5.3a, unchanged | no | none |
+| `new_issues` | array | 4.15.6 entries; present only when an issue is new (4.15.4) | -- | `example.title` as `run --json` renders a title |
 
 `rows[]` entry:
 
@@ -8049,7 +8489,7 @@ later events go positional).
 
 ### 8.1 Package
 
-`pyproject.toml`: name `agent-postmortem`, version `0.5.3`, console scripts
+`pyproject.toml`: name `agent-postmortem`, version `0.6.0`, console scripts
 `agent-postmortem` and `postmortem`, `requires-python >= 3.11`, no runtime
 dependencies, `[project.optional-dependencies].dev = ["pytest>=8",
 "ruff>=0.6"]`, classifiers, URLs (Homepage, Issues, Changelog). The wheel
@@ -8064,7 +8504,7 @@ checkout also ships `agent_postmortem/_build_info.json` (`branch`, short `commit
 printed, for a wheel built from the sdist (the release workflow's `uv build`, where there is no
 git), from the commit tagged `v<version>`, or for an editable install; a malformed stamp is
 ignored. The package version, the plugin manifest and `hook capabilities` stay the plain
-release version (`0.5.3`): run.sh compares `hook
+release version (`0.6.0`): run.sh compares `hook
 capabilities` with the manifest of the INSTALLED plugin copy and reinstalls a bundled CLI that
 differs (4.14.11), so a version that moved ahead of the cached manifest would have the bundled
 CLI replaced by the release from PyPI. `tests/test_build_identity.py`.
@@ -8181,7 +8621,7 @@ cache warm it takes 1.2 s, its output byte-identical (`tests/test_rules_propose_
 The library itself, unchanged in substance from v0: R-RETRY-SAFE,
 R-CAP-CONCURRENCY, R-NO-LONG-BASH, R-SMALL-QUANTUM, R-ASSERT-ARTIFACT,
 R-SCALAR-SCHEMA, R-CODEX-CONTRACT, R-MONITOR-RETRIES, R-GIT-CWD,
-R-MODEL-ALLOCATION (hook), and R-USAGE-LIMIT (backed by `attempt_failed`:
+R-MODEL-ALLOCATION (hook), and R-USAGE-LIMIT (backed by `attempt_failed` and `session_limit`:
 when a run reports a usage-limit failure, do not relaunch the same key
 before the reset time the failure named). What changed is what the tool
 does with them: it never writes one anywhere (R3). R-CODEX-CONTRACT is backed

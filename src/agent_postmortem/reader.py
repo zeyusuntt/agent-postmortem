@@ -45,9 +45,11 @@ from .markers import (
     KILL_SENTINEL_PREFIX,
     MACHINE_SLEEP,
     SANDBOX_WRITE_DENIED,
+    SESSION_RESTARTED,
     SHELL_GUARD_BLOCK_REGEX,
     STRUCTURED_OUTPUT_MISMATCH,
     TOOL_INPUT_INVALID,
+    USAGE_LIMIT_5H,
     USAGE_LIMIT_SESSION,
     USAGE_LIMIT_WEEKLY,
 )
@@ -163,6 +165,8 @@ _MARKER_FRAGMENTS: tuple[str, ...] = (
     *GIT_NOT_REPO,
     *USAGE_LIMIT_SESSION,
     *USAGE_LIMIT_WEEKLY,
+    *USAGE_LIMIT_5H,
+    *SESSION_RESTARTED,
     *MACHINE_SLEEP,
     *API_ERROR,
 )
@@ -2185,7 +2189,7 @@ def _finalize_assistant_marker_hits(
     context the streaming pass cannot have yet (docs/DESIGN.md 4.13.2):
     sandbox_write_denied's "assistant text block of an attempt that has
     such a call" shape (every assistant entry, once attempt_has_codex_bash
-    is known), and usage_limit_session/weekly, machine_sleep, api_error's
+    is known), and usage_limit_session/weekly/5h, machine_sleep, api_error's
     "the attempt's own final transcript entry, an assistant entry" shape
     (only the one entry that really is last, once the whole transcript has
     been read)."""
@@ -2270,7 +2274,28 @@ def _make_tool_call(
             tool_name, raw_command, run_in_background=run_in_background, cwd=cwd
         ),
         _path_state=path_state,
+        send_to_subagent=tool_name == returns.SEND_TOOL and returns.sends_to_subagent(input_obj),
     )
+
+
+def _send_outcome(text: str, is_error: bool) -> str | None:
+    """How a SendMessage call to another session ended, from its result's FULL text (docs/
+    DESIGN.md 4.3 send_undelivered): a subagent's resume or queued shape is no such send."""
+    try:
+        result = json.loads(text)
+    except (ValueError, RecursionError):
+        result = None
+    if not isinstance(result, dict):
+        return "failed" if is_error else None
+    if returns.subagent_result(result):
+        return None
+    message = result.get("message")
+    success = result.get("success")
+    if is_error or success is False:
+        return "failed"
+    if success is not True:
+        return None
+    return "offline" if markers.send_queued_offline(message) else "delivered"
 
 
 def _apply_background_hits(
@@ -2760,14 +2785,18 @@ def _read_transcript(
             ts = _parse_ts(
                 entry.get("timestamp"), transcript_path, line_no, diagnostics, quality=True
             )
-            # docs/DESIGN.md 4.13.2: trailing "attachment" entries (Claude Code 2.1.305+
-            # writes a hook_success one after the last assistant entry) do not count.
-            if raw_type != "attachment":
+            # docs/DESIGN.md 4.13.2: only user and assistant entries decide finality,
+            # including their tool-use, tool-result and thinking-only forms; one whose
+            # message is not an object is a diagnostic, no entry
+            conversational = raw_type in ("user", "assistant") \
+                and isinstance(entry.get("message"), dict)
+            if conversational:
                 final_entry_type = raw_type
                 final_entry_line_no = line_no
             if state is not None:
                 _note_entry_shape(entry, entry.get("type"), state)
 
+            entry_event_start = len(events)
             if raw_type == "user":
                 events.extend(
                     _user_events(
@@ -2797,6 +2826,12 @@ def _read_transcript(
                 events.append(_compaction_event(transcript_path, line_no, ts, raw_type))
             else:
                 events.append(_unknown_event(entry, transcript_path, line_no, ts, raw_type))
+            # Preserve even an empty conversational entry so final_event and the
+            # entry-level marker finality agree. It carries no marker or tool call.
+            if conversational and len(events) == entry_event_start:
+                empty_event = _unknown_event({}, transcript_path, line_no, ts, raw_type)
+                empty_event.text = ""
+                events.append(empty_event)
 
     attempt_has_codex_bash = any(
         call.tool_name == "Bash" and call.runs_codex_program
@@ -3182,6 +3217,8 @@ def _user_events(
                         fragment in full_text for fragment in BASH_BACKGROUNDED
                     )
                     call.exit_code = _parse_exit_code(full_text)
+                    if call.tool_name == returns.SEND_TOOL and not call.send_to_subagent:
+                        call.send_outcome = _send_outcome(full_text, is_error)
                     # docs/DESIGN.md 4.13.1's commit grammar (C-9), from the
                     # commit segments of the call's classification (computed
                     # from the FULL command text, C-11), for a completed_ok or

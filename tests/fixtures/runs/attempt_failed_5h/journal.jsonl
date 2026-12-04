@@ -1,0 +1,2 @@
+{"type": "started", "timestamp": "2026-09-26T09:00:00Z", "key": "v2:synthetic-5h", "agentId": "af500000000000001", "label": "synthetic 5-hour task", "phase": "synthetic"}
+{"type": "failed", "timestamp": "2026-09-26T09:01:00Z", "key": "v2:synthetic-5h", "agentId": "af500000000000001"}

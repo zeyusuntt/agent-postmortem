@@ -419,7 +419,15 @@ def test_status_excerpt_keys_follow_the_level_and_the_evidence_flag(env, level):
 def test_scan_json_key_sets_and_finished_type(env, capsys, level, flags):
     argv = ["scan", *flags, "--json", "--root", str(env.fleet), *LEVEL_FLAGS[level]]
     payload = _run(env, capsys, argv)[1]
-    assert set(payload) == {"schema", "disclosure", "rows", "totals"}
+    # docs/DESIGN.md 4.15.4: `new_issues` is present only when an issue is new
+    assert set(payload) - {"new_issues"} == {"schema", "disclosure", "rows", "totals"}
+    for entry in payload.get("new_issues", []):
+        assert set(entry) == {
+            "detector", "signature", "severity", "new", "first_seen", "last_seen", "runs",
+            "findings", "runs_last_7_days", "runs_previous_7_days", "example",
+        }
+        assert set(entry["example"]) == {"run_id", "at", "title"}
+        assert entry["new"] is True
     assert payload["schema"] == 3 and payload["disclosure"] == level
     kinds = set()
     for row in payload["rows"]:

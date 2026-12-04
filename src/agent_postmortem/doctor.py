@@ -466,13 +466,19 @@ def _in_flight(data: dict) -> bool:
     return isinstance(tasks, int) and not isinstance(tasks, bool) and tasks > 0
 
 
-def _job_reading(jobs_root: Path, short: str, word: str, now: float) -> tuple[str, str | None]:
-    """Whether a job file says what the native list says: ("same"|"changing"|"differs", why)."""
+def _job_reading(jobs_root: Path, short: str, word: str, now: float,
+                 live_kinds: dict[str, str]) -> tuple[str, str | None]:
+    """Whether a job file says what the native list says: ("same"|"differs", why), or ("skip", None)
+    for one that says nothing of the format: changing now, or left behind by a session resumed in a
+    terminal, whose file stopped changing with `tempo` frozen."""
     path = workers.job_file(jobs_root, short)
     data = workers.read_job(path)
     signature = workers.job_signature(path)
     if signature is not None and now - signature[0] / 1e9 < _NATIVE_SETTLED_SECONDS:
-        return "changing", None
+        return "skip", None
+    session_id = data.get("sessionId") if data is not None else None
+    if isinstance(session_id, str) and live_kinds.get(session_id) == "interactive":
+        return "skip", None
     if data is None:
         return "differs", "no job file" if workers.job_gone(path) else "job file unreadable"
     job_word = workers.effective_state(data)
@@ -513,9 +519,10 @@ def _check_native(root: Path) -> list[dict]:
     compared = 0
     differing: list[str] = []
     missing = unknown = 0
+    live_kinds = stalls.live_sessions(_config_dir() / "sessions")
     for short, word in rows:
-        reading, why = _job_reading(jobs_root, short, word, now)
-        if reading == "changing":
+        reading, why = _job_reading(jobs_root, short, word, now, live_kinds)
+        if reading == "skip":
             continue
         compared += 1
         if reading == "differs":

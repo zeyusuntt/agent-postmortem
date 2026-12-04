@@ -238,8 +238,6 @@ def test_the_live_forms_of_needs(tmp_path, monkeypatch, capsys, fields, expected
                      id="given a new prompt after it delivered"),
         pytest.param({"state": "blocked", "tempo": "active", "needs": "an old question"},
                      id="answered and running again"),
-        pytest.param({"state": "stopped", "tempo": "blocked", "needs": "approve Bash"},
-                     id="stopped while on a prompt"),
     ],
 )
 def test_a_stale_state_word_tells_nothing(tmp_path, monkeypatch, capsys, fields):
@@ -335,11 +333,16 @@ def test_the_same_prompt_again_after_working_is_told_again(tmp_path, monkeypatch
     assert PERMISSION in _hook(monkeypatch, capsys, m)
 
 
-def test_a_stopped_worker_is_not_told(tmp_path, monkeypatch, capsys):
+def test_a_worker_this_session_stopped_is_not_told(tmp_path, monkeypatch, capsys):
+    """A stop by anyone else before it finished is told (tests/test_worker_lifecycle.py), and a
+    stop while on a prompt reads as a stop, not as the prompt."""
     m = Manager(tmp_path)
     m.launched()
     assert _hook(monkeypatch, capsys, m) == ""
-    m.job(state="stopped", mtime_ago=30)
+    m.append(tool_use(None, _ago(20), "toolu_stop", "Bash", {"command": f"claude stop {SHORT}"}),
+             tool_result(None, _ago(19), "toolu_stop", "stopped",
+                         toolUseResult={"stdout": "stopped", "stderr": ""}))
+    m.job(state="stopped", tempo="blocked", needs="approve Bash", mtime_ago=30)
     assert _hook(monkeypatch, capsys, m) == ""
 
 

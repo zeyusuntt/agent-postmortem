@@ -310,8 +310,9 @@ def live_sessions(sessions_root: Path) -> dict[str, str]:
         return found
     for path in files:
         try:
-            if path.stat().st_size > _SESSION_FILE_BYTES:
-                continue
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _SESSION_FILE_BYTES:
+                continue  # a pipe with no writer never answers a read
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeDecodeError):
             continue
@@ -327,11 +328,64 @@ def live_sessions(sessions_root: Path) -> dict[str, str]:
             continue
         except PermissionError:
             pass  # it exists, owned by someone else
-        except OSError:
+        except (OSError, OverflowError):  # a pid too large for the C int is no live pid
             continue
         kind = data.get("kind")
         found[session_id] = kind if isinstance(kind, str) else "unknown"
     return found
+
+
+def live_session_ids(sessions_root: Path) -> set[str] | None:
+    """The sessions live Claude Code processes hold, or None when that cannot be told: no sessions
+    folder, one that cannot be listed, more files in it than are read, or a file that cannot be
+    read as a session record, since that one may be the session asked about. A record with a
+    dead pid is read and holds nothing."""
+    try:
+        if not sessions_root.is_dir():
+            return None
+        # iterdir raises on a folder that cannot be listed; glob would swallow it and read as empty
+        files = sorted(path for path in sessions_root.iterdir() if path.name.endswith(".json"))
+    except OSError:
+        return None
+    if len(files) > _SESSION_FILES_MAX:
+        return None
+    held: set[str] = set()
+    for path in files:
+        try:
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _SESSION_FILE_BYTES:
+                return None  # a pipe with no writer never answers a read
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        session_id = data.get("sessionId") if isinstance(data, dict) else None
+        pid = data.get("pid") if isinstance(data, dict) else None
+        if not isinstance(session_id, str) or not isinstance(pid, int) or isinstance(pid, bool) \
+                or pid <= 0:
+            return None
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass  # it exists, owned by someone else
+        except (OSError, OverflowError):  # a pid too large for the C int: not a usable record
+            return None
+        held.add(session_id)
+    return held
+
+
+_UNSET = object()
+
+
+def session_ended(main: Path | str, live_ids=_UNSET) -> bool:
+    """No live process holds this session (field test 2026-11-18, "stale rows"): every Claude Code
+    process keeps `~/.claude/sessions/<pid>.json` naming its session (2.1.328: background,
+    interactive and `claude -p` alike), so a session absent from a folder that can be read has
+    ended, and a subagent, which runs inside its session's process, with it. False whenever that
+    cannot be told. `live_ids` is `live_session_ids` read once by a caller with many sessions."""
+    ids = live_session_ids(default_sessions_root(Path(main))) if live_ids is _UNSET else live_ids
+    return ids is not None and Path(main).stem not in ids
 
 
 def session_stall(main, *, session_id: str, sessions_root: Path, now: float,

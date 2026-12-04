@@ -183,7 +183,7 @@ RULES: dict[str, Rule] = {
             "before the reset time the failure named."
         ),
         enforcement="prompt",
-        detectors=("attempt_failed",),
+        detectors=("attempt_failed", "session_limit"),
         hook_template=None,
         target_kind="workflow prompt",
     ),

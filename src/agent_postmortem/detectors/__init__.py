@@ -21,7 +21,8 @@ __all__ = [
 ]
 
 # docs/DESIGN.md 4.3: the eight tooling detectors, scanned by a session's
-# main thread as well as every child attempt. Named here once so a caller
+# main thread as well as every child attempt. session_limit is session-main-only
+# and is discovered by all_detectors, but is not a tooling detector. Named here once so a caller
 # that must run only these (docs/DESIGN.md 7.2's session-end hook, D5) does
 # not have to spell the list out itself.
 TOOLING_DETECTOR_IDS: frozenset[str] = frozenset({

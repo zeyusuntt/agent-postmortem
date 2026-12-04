@@ -307,7 +307,15 @@ def test_a_user_entry_after_the_usage_limit_text_makes_it_not_final(tmp_path):
     assert finding.metrics["cause"] != "usage_limit_session"
 
 
-def test_a_system_entry_after_the_usage_limit_text_makes_it_not_final(tmp_path):
+def test_a_system_entry_after_the_usage_limit_text_does_not_hide_the_cause(tmp_path):
     system = {"type": "system", "content": "note"}
     finding = _causes_with_tail(tmp_path, [system])["af100000000000001"]
-    assert finding.metrics["cause"] != "usage_limit_session"
+    assert finding.metrics["cause"] == "usage_limit_session"
+
+
+def test_5h_usage_limit_cause_and_reset_time():
+    run = reader.load_run(FIXTURES_ROOT / "attempt_failed_5h")
+    (finding,) = attempt_failed.DETECTOR.run(run)
+    assert finding.metrics == {"cause": "usage_limit_5h", "retry_now": "no", "reset_time": "12:10am"}
+    assert "5-hour usage limit reached, resets 12:10am" in finding.title
+    assert finding.rule_id == "R-USAGE-LIMIT"

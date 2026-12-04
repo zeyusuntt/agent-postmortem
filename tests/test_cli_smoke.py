@@ -772,8 +772,8 @@ def test_scan_totals_are_stratified_by_kind(tmp_path, capsys):
     code = main(["scan", "--root", str(tmp_path)])
     captured = capsys.readouterr()
     assert code == 0, captured.err
-    assert "workflow runs" in captured.out
-    assert "session runs" in captured.out
+    assert "workflow run" in captured.out  # "1 workflow run" in the singular (2026-11-18)
+    assert "session run" in captured.out
 
 
 def test_scan_marks_an_unfinished_workflow_row_unfinished(tmp_path, capsys):

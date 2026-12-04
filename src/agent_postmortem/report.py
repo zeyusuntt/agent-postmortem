@@ -15,6 +15,7 @@ import shlex
 import textwrap
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from . import commands, disclosure, ledger, reader, severity
 from .detectors.base import attempt_seconds, format_duration, wasted_attempts
@@ -575,9 +576,11 @@ def _summary_line(run: Run) -> str:
     )
     killed = sum(1 for attempt in run.attempts if attempt.outcome == "killed")
     return (
-        f"{agent_count} agents became {attempt_count} attempts; "
-        f"{retries} silent retries burned {format_duration(wasted_seconds)}; "
-        f"{killed} kills recorded as user interrupts"
+        f"{agent_count} {_plural(agent_count, 'agent')} became {attempt_count} "
+        f"{_plural(attempt_count, 'attempt')}; "
+        f"{retries} silent {'retry' if retries == 1 else 'retries'} burned "
+        f"{format_duration(wasted_seconds)}; "
+        f"{killed} {_plural(killed, 'kill')} recorded as user interrupts"
     )
 
 
@@ -596,7 +599,8 @@ def _session_summary_line(run: Run) -> str:
         if attempt.interrupt is not None and attempt.interrupt.cause == "unattributed"
     )
     return (
-        f"session ran {format_duration(run_seconds)}; {subagents} subagents, "
+        f"session ran {format_duration(run_seconds)}; "
+        f"{subagents} {_plural(subagents, 'subagent')}, "
         f"{interrupted} interrupted ({unattributed} unattributed); retries not observable"
     )
 
@@ -673,7 +677,9 @@ def _activity_recent(run: Run, now: datetime) -> bool:
         return run.lifecycle is not None and run.lifecycle.activity == "recent"
     if run.ended_at is None:
         return False
-    return reader.activity_word(_aware(run.ended_at).timestamp(), now.timestamp()) == "recent"
+    if reader.activity_word(_aware(run.ended_at).timestamp(), now.timestamp()) != "recent":
+        return False
+    return run.path is None or not session_gone(run.path)  # field test 2026-11-18
 
 
 def _run_header_line(run: Run, findings: list[Finding], show_age: bool = True) -> str:
@@ -711,6 +717,7 @@ def _run_header_line(run: Run, findings: list[Finding], show_age: bool = True) -
 _CAUSE_PHRASES = {
     "usage_limit_session": "session usage limit reached",
     "usage_limit_weekly": "weekly usage limit reached",
+    "usage_limit_5h": "5-hour usage limit reached",
     "machine_sleep": "the machine went to sleep",
     "api_error": "a server error occurred",
     "interrupted": "interrupted before finishing",
@@ -1027,9 +1034,36 @@ RETURN_CLASSES = (
 )
 
 
+_ENDED_SECONDS = 10.0
+_ended_seen: dict[tuple[str, int | None], tuple[float, bool]] = {}
+
+
+def session_gone(main_path) -> bool:
+    """No live process holds this session (stalls.session_ended), read again when the sessions
+    folder changes and at least every 10 s, since a run asks once per agent."""
+    import time
+
+    from . import stalls
+
+    try:
+        folder = stalls.default_sessions_root(Path(main_path)).stat().st_mtime_ns
+    except OSError:
+        folder = None
+    key = (str(main_path), folder)
+    seen = _ended_seen.get(key)
+    now = time.monotonic()
+    if seen is None or now - seen[0] > _ENDED_SECONDS:
+        if len(_ended_seen) > 256:
+            _ended_seen.clear()
+        seen = (now, stalls.session_ended(main_path))
+        _ended_seen[key] = seen
+    return seen[1]
+
+
 def transcript_recent(attempt: Attempt) -> bool:
-    """The child's transcript was modified within UNKNOWN_QUIET_SECONDS (600 s) of now. A file
-    that cannot be statted is not recent."""
+    """The child's transcript was modified within UNKNOWN_QUIET_SECONDS (600 s) of now, and its
+    session's process is not known to be gone (a subagent runs inside it). A file that cannot be
+    statted is not recent."""
     path = attempt.transcript_path
     if path is None:
         return False
@@ -1037,7 +1071,12 @@ def transcript_recent(attempt: Attempt) -> bool:
         mtime = path.stat().st_mtime
     except OSError:
         return False
-    return reader.activity_word(mtime) == "recent"
+    if reader.activity_word(mtime) != "recent":
+        return False
+    if path.parent.name == "subagents" and len(path.parents) > 2:
+        main = path.parent.parent.parent / f"{path.parent.parent.name}.jsonl"
+        return not session_gone(main)
+    return True
 
 
 def return_class(attempt: Attempt) -> str:
@@ -2404,11 +2443,13 @@ def _scan_triage_totals_line(label: str, totals: dict) -> str:
     session = totals.get("session", {})
     wasted_seconds = workflow.get("wasted_hours", 0.0) * 3600.0
     return (
-        f"{label:<14}{'  ' if len(label) >= 14 else ''}{workflow.get('runs', 0)} workflow runs, "
+        f"{label:<14}{'  ' if len(label) >= 14 else ''}{workflow.get('runs', 0)} "
+        f"{_plural(workflow.get('runs', 0), 'workflow run')}, "
         f"{workflow.get('runs_with_retries', 0)} with retries, "
         f"{format_duration(wasted_seconds)} wasted; "
-        f"{session.get('runs', 0)} session runs, "
-        f"{session.get('interrupted', 0)} subagents interrupted"
+        f"{session.get('runs', 0)} {_plural(session.get('runs', 0), 'session run')}, "
+        f"{session.get('interrupted', 0)} {_plural(session.get('interrupted', 0), 'subagent')} "
+        f"interrupted"
     )
 
 
@@ -2432,6 +2473,7 @@ def render_scan_triage_text(
     both_kinds: bool = True,
     all_label: str = "ALL TIME",
     older_blocked: int = 0,
+    oldest_blocked: str | None = None,
     read_in_part: int = 0,
 ) -> str:
     """unit M3b: the new default `scan` text output. `shown_candidates` is
@@ -2449,7 +2491,7 @@ def render_scan_triage_text(
     note = (
         f"; showing {len(shown_candidates)}, use --limit N or --all for more" if truncated else ""
     )
-    lines = [f"NEEDS ATTENTION ({total_candidates} of {total_runs} runs{note})"]
+    lines = [f"NEEDS ATTENTION ({total_candidates + older_blocked} of {total_runs} runs{note})"]
     if not shown_candidates and not total_candidates and not older_blocked:
         # P12: never a bare header; and no clean bill for what could not be read whole
         lines.append("  nothing needs attention in what could be read" if read_in_part
@@ -2472,7 +2514,8 @@ def render_scan_triage_text(
         )
         lines.append(f"    -> {redactor(candidate['command'])}")
     if older_blocked:
-        lines.append(f"  {older_blocked} more blocked in other sessions for over 3 days: "
+        oldest = f", the oldest for {oldest_blocked}" if oldest_blocked else ""
+        lines.append(f"  {older_blocked} more blocked in other sessions for over 3 days{oldest}: "
                      "agent-postmortem status")
     if read_in_part:  # `--all` said so, the default view did not
         lines.append(f"  {read_in_part} of {total_runs} runs could only be read in part, so "
@@ -2488,7 +2531,8 @@ def render_scan_triage_text(
         for entry in shown_live:
             lines.append(
                 f"  {entry['run'].run_id}{_triage_tag(entry, redactor)}  possibly live  "
-                f"{entry['verdict']}  {redactor(entry['command'])}"
+                f"{entry['verdict']}{'; ' + entry['silent'] if entry.get('silent') else ''}  "
+                f"{redactor(entry['command'])}"
             )
     lines.append(_scan_triage_totals_line("LAST 7 DAYS", totals_7d))
     lines.append(_scan_triage_totals_line(all_label, totals_all))
@@ -2518,7 +2562,8 @@ def _scan_row_line(row: dict, redactor: Redactor) -> str:
         verdict = f"{verdict} possibly running"
     line = (
         f"{row.get('run_id', '')}  {row.get('date', '')}  {project}  {kind}  "
-        f"{row.get('agents', 0)} agents  {row.get('attempts', 0)} attempts  "
+        f"{row.get('agents', 0)} {_plural(row.get('agents', 0), 'agent')}  "
+        f"{row.get('attempts', 0)} {_plural(row.get('attempts', 0), 'attempt')}  "
         f"{verdict}  {row.get('top_detector') or '-'}"
     )
     return line
@@ -2533,10 +2578,12 @@ def _scan_totals_lines(totals: dict) -> list[str]:
     workflow = totals.get("workflow", {})
     session = totals.get("session", {})
     lines = [
-        f"{workflow.get('runs', 0)} workflow runs, "
+        f"{workflow.get('runs', 0)} {_plural(workflow.get('runs', 0), 'workflow run')}, "
         f"{workflow.get('runs_with_retries', 0)} with retries, "
-        f"{workflow.get('attempts', 0)} attempts, {workflow.get('wasted_hours', 0.0):.1f}h wasted",
-        f"{session.get('runs', 0)} session runs, {session.get('subagents', 0)} subagents, "
+        f"{workflow.get('attempts', 0)} {_plural(workflow.get('attempts', 0), 'attempt')}, "
+        f"{workflow.get('wasted_hours', 0.0):.1f}h wasted",
+        f"{session.get('runs', 0)} {_plural(session.get('runs', 0), 'session run')}, "
+        f"{session.get('subagents', 0)} {_plural(session.get('subagents', 0), 'subagent')}, "
         f"{session.get('interrupted', 0)} interrupted",
     ]
     findings_per_detector = totals.get("findings_per_detector", {})
