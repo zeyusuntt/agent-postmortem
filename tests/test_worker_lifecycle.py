@@ -14,7 +14,6 @@ told; nor is a stop or a removal after the worker delivered. Synthetic data only
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import time
 from datetime import datetime, timezone
@@ -26,6 +25,8 @@ from test_worker_notice import SHORT, Manager, _ago, _hook
 
 from agent_postmortem import hook_gate, hooks_cli, workers
 from agent_postmortem import state as ap_state
+
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
 
 STOPPED_BY_OTHERS = "this session ran"
 
@@ -211,8 +212,7 @@ def test_a_restart_missed_whole_is_told_once_at_the_next_restart_word(
     _worker_transcript(m, restarted_ago=100)
     assert _hook(monkeypatch, capsys, m) == ""  # working: no restart word, nothing read
     m.job(state="running", tempo="idle", mtime_ago=0)
-    # the age is the wall clock's: a slow runner can reach the hook a second later
-    assert re.search(r"exited unexpectedly 10[01]s ago", _hook(monkeypatch, capsys, m))
+    assert "exited unexpectedly 100s ago" in _hook(monkeypatch, capsys, m)
     m.job(state="running", tempo="active", mtime_ago=0)
     assert _hook(monkeypatch, capsys, m) == ""
 
@@ -451,7 +451,7 @@ def test_a_note_written_after_the_first_look_at_the_restart_is_found(
     state, tempo = after
     m.job(state=state, tempo=tempo, mtime_ago=0)
     text = _hook(monkeypatch, capsys, m)
-    assert re.search(r"exited unexpectedly 1[6-9]s ago", text), text  # the note's age, not 0 s
+    assert "exited unexpectedly 16s ago" in text, text  # the note's age, not 0 s
     m.job(state="working", tempo="active", mtime_ago=0, detail="next step")
     assert _hook(monkeypatch, capsys, m) == ""  # once
 

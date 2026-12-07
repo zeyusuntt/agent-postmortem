@@ -20,6 +20,8 @@ from test_worker_notice import PERMISSION, SHORT, Manager, _ago, _hook
 from agent_postmortem import hooks_cli, live, workers
 from agent_postmortem.cli import main
 
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
+
 OTHER = "0a0b0c0d"
 FREE_TEXT = "zz-private: choose option a or b"
 

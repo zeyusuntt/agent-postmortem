@@ -49,7 +49,8 @@ def _run(monkeypatch, capsys, main_path, tasks, columns=100) -> dict[str, str]:
     return rows
 
 
-def test_a_quiet_running_subagent_shows_its_quiet_time(tmp_path, monkeypatch, capsys):
+def test_a_quiet_running_subagent_shows_its_quiet_time(tmp_path, monkeypatch, capsys,
+                                                       frozen_wall_clock):
     main_path = _main(tmp_path)
     quiet, busy = aid(51), aid(52)
     for agent in (quiet, busy):

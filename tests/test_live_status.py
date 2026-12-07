@@ -9,6 +9,7 @@ import re
 import time
 from datetime import timedelta
 
+import pytest
 from live_helpers import (
     FAKE_UUID,
     KILL_SENTINEL_TOOL,
@@ -24,6 +25,8 @@ from test_live_session import SLUG, T0, _launch, _sub_path, _writes
 
 from agent_postmortem import live, state
 from agent_postmortem.cli import main
+
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
 
 
 def _busy_session(tmp_path):

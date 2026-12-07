@@ -21,6 +21,8 @@ from test_worker_notice import LAUNCH, PERMISSION, SHORT, Manager, _ago, _hook, 
 
 from agent_postmortem import hooks_cli, live, stalls, state, watcher, workers
 
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
+
 VERSION = "2.1.318"
 
 

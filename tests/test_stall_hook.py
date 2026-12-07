@@ -6,7 +6,7 @@ At the session's next tool call or prompt, a background command whose files have
 since for 2 minutes, is told once, the way an interrupted subagent is. The field worker had no
 subagent at all, which the gate used to answer without reading anything.
 
-These tests run the real gate (`hooks_cli.dispatch("post-tool")`) on the wall clock: transcript
+These tests run the real gate (`hooks_cli.dispatch("post-tool")`) on a shared frozen wall clock: transcript
 times and file times are set relative to now. Synthetic data only: the fake session id, paths
 under tmp_path.
 """
@@ -25,13 +25,15 @@ from test_live_session import SLUG
 
 from agent_postmortem import commands, hook_gate, hooks_cli, state
 
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
+
 STDIN_LINE = "Reading additional input from stdin...\n"
 TASK = "b00000001"
 FIELD = 'codex exec --sandbox read-only "$(cat prompt.txt)" > review.md 2> review.log'
 
 
 def _ago(seconds: float) -> datetime:
-    return datetime.now(timezone.utc) - timedelta(seconds=seconds)
+    return datetime.fromtimestamp(time.time(), timezone.utc) - timedelta(seconds=seconds)
 
 
 class Worker:
@@ -134,7 +136,7 @@ def test_the_gate_opens_again_when_a_command_can_have_gone_silent(tmp_path, monk
     assert _hook(monkeypatch, capsys, w) == ""  # 58 s: not yet a wait on stdin
     gate_path = hook_gate._gate_path(str(w.main))
     gate = json.loads(state.read_private_bytes(gate_path))
-    assert gate["recheck_at"] == __import__("pytest").approx(time.time() - 58 + 120, abs=5)
+    assert gate["recheck_at"] == time.time() - 58 + 120
     # two minutes pass: every file ages, and the gate's recheck time is due
     for path, ago in ((w.task_output, 180), (out, 180), (log, 178)):
         w.set_time(path, ago)

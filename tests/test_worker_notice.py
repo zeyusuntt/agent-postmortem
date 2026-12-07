@@ -5,7 +5,7 @@ Claude Code records a background session's state in its job file and tells nobod
 decides this feature: a manager session that does nothing special is told, within one tool call,
 that its worker waits on "approve ...", and a worker that delivered is not reported as a problem.
 
-These tests run the real gate (`hooks_cli.dispatch("post-tool")`) on the wall clock. Synthetic
+These tests run the real gate (`hooks_cli.dispatch("post-tool")`) on a shared frozen wall clock. Synthetic
 data only: the fake session id, paths under tmp_path, invented worker names.
 """
 
@@ -16,6 +16,7 @@ import json
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from math import inf, nextafter
 
 import pytest
 from live_helpers import FAKE_UUID, assistant_text, tool_result, tool_use, user, write_jsonl
@@ -23,13 +24,15 @@ from test_live_session import SLUG
 
 from agent_postmortem import hook_gate, hooks_cli, live, state, workers
 
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
+
 SHORT = "a1b2c3d4"
 LAUNCH = 'cd ~/work && claude --bg -n night-run --permission-mode auto "$(cat brief.md)"'
 PERMISSION = "approve Entering worktree"
 
 
 def _ago(seconds: float) -> datetime:
-    return datetime.now(timezone.utc) - timedelta(seconds=seconds)
+    return datetime.fromtimestamp(time.time(), timezone.utc) - timedelta(seconds=seconds)
 
 
 def _iso(when: datetime) -> str:
@@ -78,10 +81,15 @@ class Manager:
                 "createdAt": _iso(_ago(created_ago)), "updatedAt": _iso(_ago(1)),
                 "detail": "", "output": None, **fields}
         path = job_dir / "state.json"
+        previous_mtime = path.stat().st_mtime if path.exists() else None
         path.write_text(json.dumps(data), encoding="utf-8")
-        if mtime_ago is not None:
-            stamp = time.time() - mtime_ago
-            os.utime(path, (stamp, stamp))
+        # A newly written job is also at the test's now, including with a frozen clock.
+        stamp = time.time() - (0.0 if mtime_ago is None else mtime_ago)
+        # Distinct same-size writes must remain visible to the signature gate.
+        # Move by one float step into the past without changing the printed age.
+        if stamp == previous_mtime:
+            stamp = nextafter(stamp, -inf)
+        os.utime(path, (stamp, stamp))
 
     def payload(self, command: str = "ls", stdout: str = "") -> dict:
         return {"hook_event_name": "PostToolUse", "session_id": FAKE_UUID,
@@ -737,7 +745,7 @@ def test_the_stall_clock_opens_the_gate(tmp_path, monkeypatch, capsys):
     gate = json.loads(hook_gate._gate_path(str(m.main)).read_bytes())
     # the job file was just written, so the first mark that can be due, a worker idle on an MCP task
     # for 10 minutes (test_tool_wait.py), runs from now; STALLED's 30 come later
-    assert gate["recheck_at"] == pytest.approx(time.time() + 600, abs=30)
+    assert gate["recheck_at"] == time.time() + 600
 
 
 def test_an_ending_waits_when_the_workers_fill_the_budget(tmp_path, monkeypatch, capsys):

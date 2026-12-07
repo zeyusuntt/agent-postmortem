@@ -8,9 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.6.2]
 
 The v0.6.1 tag was pushed, but its release build stopped at the test step, so 0.6.1 was never
-published. Four tests used a macOS-only path in their fixture and failed on Linux, and one timing
-check read 101 seconds for 100 on a slow runner. 0.6.2 fixes those tests; its code is the same as
-0.6.1, described below.
+published. Four tests used a macOS-only path in their fixture and failed on Linux, and tests that
+checked an age such as "90s ago" against the wall clock read one second more on slow runners; they
+now run on a frozen clock. Only tests changed: the code is the same as 0.6.1, described below.
 
 ## [0.6.1]
 

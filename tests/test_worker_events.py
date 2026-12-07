@@ -17,6 +17,7 @@ import stat
 import time
 from datetime import datetime, timezone
 
+import pytest
 from live_helpers import user, write_jsonl
 from test_live_session import SLUG
 from test_stop_watch import Life, _manager
@@ -24,6 +25,8 @@ from test_worker_notice import PERMISSION, SHORT, Manager, _hook
 
 from agent_postmortem import events, live
 from agent_postmortem.cli import main
+
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
 
 WORKER_SID = f"{SHORT}-0000-4000-8000-000000000000"
 
@@ -34,7 +37,7 @@ def _rows() -> list[dict]:
 
 def _worker_transcript(m: Manager) -> object:
     path = m.main.parent.parent / SLUG / f"{WORKER_SID}.jsonl"
-    write_jsonl(path, [user(None, datetime.now(timezone.utc), "the task")])
+    write_jsonl(path, [user(None, datetime.fromtimestamp(time.time(), timezone.utc), "the task")])
     return path
 
 
@@ -52,7 +55,7 @@ def test_each_state_change_is_logged_with_ids_and_classes_only(tmp_path, monkeyp
     blocked = rows[1]
     assert blocked["session"] == WORKER_SID and blocked["launcher"] == m.main.stem
     assert blocked["label"] == "approve Entering worktree"
-    assert abs(blocked["since"] - (time.time() - 900)) < 30
+    assert blocked["since"] == time.time() - 900
     raw = events.events_path().read_bytes()
     assert b"zz-secret" not in raw and b"night-run" not in raw
 

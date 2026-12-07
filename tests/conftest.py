@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import inspect
 import os
 import shutil
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -18,6 +21,29 @@ _UV_FOLDERS = {
     "UV_PYTHON_INSTALL_DIR": os.environ.get("UV_PYTHON_INSTALL_DIR")
     or str(Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "uv" / "python"),
 }
+
+
+@pytest.fixture
+def frozen_wall_clock(monkeypatch):
+    """Opt in when setup and assertions describe ages relative to the same now.
+
+    Match the synthetic transcripts' whole-second precision. Keep monotonic time
+    and sleep real so application budgets and the delay proof still run normally.
+    Tests that advance time can replace time.time again with their own clock.
+    """
+    from agent_postmortem import live, report, status
+
+    now = float(int(time.time()))
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(report, "_now", lambda: datetime.fromtimestamp(time.time(), timezone.utc))
+    # These defaults captured the real function at import, before monkeypatching.
+    # Unwrap the optional delay plugin without removing its real sleep.
+    for function in (status.snapshot, live.SessionFollower.__init__):
+        target = inspect.unwrap(function)
+        monkeypatch.setattr(target, "__kwdefaults__", {
+            **target.__kwdefaults__, "now": lambda: time.time(),
+        })
+    return now
 
 
 def _is_outside_setting(name: str) -> bool:

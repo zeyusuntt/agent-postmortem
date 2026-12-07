@@ -76,6 +76,12 @@ def _scan(capsys, root, *extra) -> tuple[int, str]:
 NOW = datetime.now(timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _freeze_issue_clock(monkeypatch):
+    """The issue windows and ages use the same now as their synthetic timestamps."""
+    monkeypatch.setattr("agent_postmortem.report._now", lambda: NOW)
+
+
 def test_a_new_issue_in_a_session_that_started_weeks_ago_opens_scan(tmp_path, capsys):
     root = tmp_path / "projects"
     _session(root, 1, NOW - timedelta(days=20), [])  # history: the logs reach back 20 days

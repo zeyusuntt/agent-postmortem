@@ -22,6 +22,8 @@ from test_worker_notice import SHORT, Manager, _ago, _hook
 
 from agent_postmortem import hook_gate, stalls, state, status, workers
 
+pytestmark = pytest.mark.usefixtures("frozen_wall_clock")
+
 WORKER_SESSION = f"{SHORT}-0000-4000-8000-000000000000"
 
 
@@ -76,7 +78,7 @@ def _open(tmp_path, entries, ago=2000.0, now=None):
 
 def test_a_call_with_no_result_past_the_mark_is_read(tmp_path):
     found = _open(tmp_path, [tool_use(None, _ago(2000), "toolu_1", "Bash", {"command": "x"})])
-    assert found is not None and found["tool"] == "Bash" and 1990 <= found["seconds"] <= 2010
+    assert found is not None and found["tool"] == "Bash" and found["seconds"] == 2000
 
 
 def test_a_call_with_a_result_is_not(tmp_path):
@@ -344,7 +346,7 @@ def test_status_lists_a_worker_idle_on_an_mcp_task(tmp_path, monkeypatch, capsys
     found = _background(m, monkeypatch)
     assert found["counts"].get("waiting") == 1, found["counts"]
     (row,) = [entry for entry in found["sessions"] if entry["state"] == "waiting"]
-    assert row["label"] == "MCP" and 1990 <= row["age_seconds"] <= 2010, row
+    assert row["label"] == "MCP" and row["age_seconds"] == 2000, row
 
 
 def test_a_task_that_ended_says_nothing_more(tmp_path, monkeypatch, capsys):
