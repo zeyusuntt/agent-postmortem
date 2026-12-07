@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from agent_postmortem import cli, redact
+from agent_postmortem.detectors import missing_artifact
 from agent_postmortem.disclosure import DisclosureContext
 from agent_postmortem.redact import Redactor
 from tests.test_field_v03 import (
@@ -381,6 +382,12 @@ def _field_session(tmp_path, monkeypatch):
         {**_assistant_text("Delegating.", base + timedelta(seconds=1)), "sessionId": FAKE_UUID},
     ])
     absent = f"/private/tmp/claude-501/{FAKE_SLUG}/{FAKE_UUID}/scratchpad/cards/x.md"
+    # The field case is a macOS session. On another host `/private` does not exist and the path
+    # names no host obligation (a container path), so say what the macOS host said: absent now.
+    real_absence = missing_artifact.artifact_absence
+    monkeypatch.setattr(missing_artifact, "artifact_absence",
+                        lambda path, cwd=None: "absent_now" if path == absent
+                        else real_absence(path, cwd))
     sub = main.parent / FAKE_UUID / "subagents" / f"agent-{SUB}.jsonl"
     bash = _assistant_tool("tb", "Bash", {"command": "ls"}, base + timedelta(seconds=3), SUB)
     bash["cwd"] = REGISTERED

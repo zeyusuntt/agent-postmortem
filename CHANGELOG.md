@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2]
+
+The v0.6.1 tag was pushed, but its release build stopped at the test step, so 0.6.1 was never
+published. Four tests used a macOS-only path in their fixture and failed on Linux, and one timing
+check read 101 seconds for 100 on a slow runner. 0.6.2 fixes those tests; its code is the same as
+0.6.1, described below.
+
 ## [0.6.1]
 
 0.6.1 tells you about three more ways a background worker fails quietly, and stops several false

@@ -211,7 +211,8 @@ def test_a_restart_missed_whole_is_told_once_at_the_next_restart_word(
     _worker_transcript(m, restarted_ago=100)
     assert _hook(monkeypatch, capsys, m) == ""  # working: no restart word, nothing read
     m.job(state="running", tempo="idle", mtime_ago=0)
-    assert "exited unexpectedly 100s ago" in _hook(monkeypatch, capsys, m)
+    # the age is the wall clock's: a slow runner can reach the hook a second later
+    assert re.search(r"exited unexpectedly 10[01]s ago", _hook(monkeypatch, capsys, m))
     m.job(state="running", tempo="active", mtime_ago=0)
     assert _hook(monkeypatch, capsys, m) == ""
 
