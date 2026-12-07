@@ -5,6 +5,50 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1]
+
+0.6.1 tells you about three more ways a background worker fails quietly, and stops several false
+alarms that users reported. Refresh the plugin to get it: `claude plugin marketplace update
+agent-postmortem`, then `claude plugin update agent-postmortem@agent-postmortem`.
+
+### Added
+
+- A worker that Claude Code restarts again and again is told once as a restart loop, when a restart
+  shows in its job file and its transcript holds three restart notes from the last 15 minutes, and
+  again when the count doubles. Until now each restart was its own crash line.
+- A background worker is told when the session that launched it has no live process, so nothing will
+  read its result or answer its questions. `status` marks such a worker too. The launcher is found
+  once, from its launch line in a sibling transcript.
+- The session that launched a worker is told when Claude Code stops one of the worker's background
+  commands because the system is running low on memory. Told once per command.
+- `status --failed` lists the session's failed, killed and stopped background commands, in those
+  three groups, with their age, exit code and command. A command ending in `grep` (exit 1 means no match) and a
+  command stopped for low memory are marked. A store written by an older version is read again from
+  the transcript once, so older commands show their details too.
+- `status` names up to 10 running background commands that have written nothing for 30 minutes or
+  more, and counts the rest.
+- A `pgrep -f` wait loop whose pattern appears in the command's own text is warned about at launch:
+  pgrep finds the waiting shell itself, so a `while` loop never ends and an `until` loop ends at once. The warning suggests the bracket form
+  of the same pattern.
+
+### Changed
+
+- A background command that runs one script is judged by that script too. The script is read once
+  when the call is parsed (a regular file of at most 256 KB, named with a slash or given to `sh`,
+  `bash` or `zsh`), and so is a program whose first line runs one of those shells. Its literal
+  output redirects are watched like the command's own, its `# postmortem: silent-wait` marker counts,
+  and a `while` or `until` loop in it that sleeps, like bare `caffeinate`, gets softer words: the command is built to
+  wait, so its silence may be fine.
+
+### Fixed
+
+- A `codex` command whose own stdin is redirected or piped is no longer told as waiting on stdin, and
+  the stdin rule now needs every output of the command to be readable.
+- A missing-file CLAIM is no longer raised for a path that continues a quoted name (`` `RUN`/notes.md``),
+  a path whose top folder does not exist on this machine (a container path such as `/app`), a file at
+  the filesystem root, or a pattern folder such as `tasks/TN/brief.md` that matches real files. With
+  `--local`, the CLAIM row prints the real paths.
+
 ## [0.6.0]
 
 0.6.0 tells you about five cases that 0.5.3 read as CLEAN: a background worker stopped by someone

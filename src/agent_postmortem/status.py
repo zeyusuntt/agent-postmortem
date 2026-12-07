@@ -14,7 +14,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import events, live, stalls, state, workers
+from . import commands, events, live, stalls, state, workers
 from .redact import Redactor
 
 # Claude Code's own tool names: the only tool names status prints (a plugin or MCP tool name can
@@ -200,6 +200,8 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
     one that delivered counts as `delivered`; `mine` holds the launches of the session asking, by
     short id (MainFacts.workers), checked against each job's own createdAt; `only` keeps just the
     jobs of those short ids (`run`'s WORKERS line)."""
+    from . import launcher
+
     counts: dict[str, int] = {}
     listed: list[dict] = []
     try:
@@ -219,13 +221,18 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
         if word not in ("working", "blocked") and now - mtime > _BACKGROUND_RECENT_SECONDS:
             continue
         jobs.append((job_dir, word, session_id, mtime))
+    sessions_root = projects_root.parent / "sessions"
+    inventory = stalls.session_inventory(sessions_root) if jobs else None
+    session_records = inventory.records if inventory is not None else {}
+    live_ids = inventory.live_ids if inventory is not None else None
+    launcher_cache = state.read_cache(state.live_store_path()) if jobs else {}
     eligible = [(job_dir, session_id, mtime) for job_dir, word, session_id, mtime in jobs
                 if word == "working" and session_id and now - mtime >= workers.MCP_TASK_WAIT_SECONDS
                 and (want is None or want(_job_name_and_cwd(job_dir)[1]))]
     stalled: dict[Path, dict] = {}
     waiting: dict[Path, dict] = {}
     if eligible:
-        kinds = stalls.live_sessions(projects_root.parent / "sessions")
+        kinds = stalls.live_sessions(inventory if inventory is not None else sessions_root)
         candidates = []
         for job_dir, session_id, mtime in eligible:
             main = _job_transcript(projects_root, session_id)
@@ -246,6 +253,7 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
             if stall is not None:
                 stalled[job_dir] = stall
     for job_dir, word, session_id, mtime in jobs:
+        before = len(listed)
         stall = stalled.get(job_dir)
         call = waiting.get(job_dir)
         if stall is not None:
@@ -294,6 +302,21 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
                            "short": job_dir.name,
                            "mine": isinstance(launch, dict) and workers.created_during(
                                data, launch.get("ts"), launch.get("end"))})
+        main = _job_transcript(projects_root, session_id) if session_id else None
+        supervisor = launcher.status_check(main, now, cache=launcher_cache,
+                                           sessions=session_records, live_ids=live_ids) \
+            if main is not None else None
+        if supervisor is not None and supervisor.lost:
+            if len(listed) == before:
+                name, cwd = _job_name_and_cwd(job_dir)
+                launch = (mine or {}).get(job_dir.name)
+                listed.append({"session": live.session_public_id(main), "state": word,
+                               "age_seconds": round(now - mtime), "session_id": session_id,
+                               "name": name, "cwd": cwd, "short": job_dir.name,
+                               "mine": isinstance(launch, dict) and workers.created_during(
+                                   workers.read_job(str(job_dir / "state.json")) or {},
+                                   launch.get("ts"), launch.get("end"))})
+            listed[-1]["launcher_missing"] = True
     return {"counts": counts, "sessions": listed}
 
 
@@ -377,14 +400,15 @@ STALL_UNKNOWN = object()  # a read cut short: neither a stall nor the end of one
 
 
 def _job_stall(main: Path, now: float, kinds: dict[str, str],
-               deadline: float | None = None) -> object:
+               deadline: float | None = None, inventory=None) -> object:
     """docs/DESIGN.md 4.14.4: the STALLED reading of a background
     job's own session, from its own snapshot (without a BACKGROUND list of its own), or None. With
     a `deadline` (time.monotonic), a read cut short keeps its place and returns STALL_UNKNOWN."""
     read: dict = {}
     try:
+        options = {"inventory": inventory} if inventory is not None else {}
         found = snapshot(main, now=lambda: now, background=False, live_kinds=kinds,
-                         read_deadline=deadline, read_state=read).get("stalled")
+                         read_deadline=deadline, read_state=read, **options).get("stalled")
     except OSError:
         return None if deadline is None else STALL_UNKNOWN
     return STALL_UNKNOWN if deadline is not None and not read.get("complete") else found
@@ -426,14 +450,59 @@ def _commands(main: live.MainFacts, stamp: float) -> dict:
     goes beside the count, and each running one says how long its
     files have been unchanged and whether it waits on stdin."""
     counts, oldest = main.commands()
+    running = stalls.running_commands(main, stamp)
+    for row in running:
+        row["command"] = main.shells[row["task_id"]].get("command")
     return {"counts": counts,
             "oldest_running_seconds": round(stamp - oldest) if oldest is not None else None,
-            "running": stalls.running_commands(main, stamp)}
+            "running": running}
+
+
+def _failed_commands(main: live.MainFacts, stamp: float) -> list[dict]:
+    rows = []
+    for task, shell in main.shells.items():
+        if not isinstance(shell, dict):
+            continue
+        end = live._WORKFLOW_END_WORDS.get(shell.get("end"))
+        if end not in ("failed", "killed", "stopped"):
+            continue
+        at = shell.get("end_ts")
+        age = round(stamp - at) if isinstance(at, (int, float)) \
+            and not isinstance(at, bool) else None
+        code = shell.get("exit_code")
+        code = code if isinstance(code, int) and not isinstance(code, bool) else None
+        text = shell.get("command")
+        text = text if isinstance(text, str) else None
+        lexed = commands.lex(text) if text and code == 1 else None
+        # A final literal grep stage can return 1 merely because it matched nothing.
+        # Lexing keeps a quoted pipe or a grep argument from becoming a pipeline stage.
+        segments = lexed.segments if lexed and lexed.placed else ()
+        last = segments[-1] if segments else None
+        grep = bool(last and last.words and Path(last.words[0].text).name == "grep"
+                    and (len(segments) == 1 or segments[-2].sep_after in ("|", "|&")))
+        rows.append({"task_id": task, "end": end, "ended_seconds": age,
+                     "exit_code": code, "command": text, "grep_no_match": grep,
+                     "low_memory": end == "killed" and shell.get("low_memory") is True})
+    return sorted(rows, key=lambda row: (row["ended_seconds"] is None,
+                                         row["ended_seconds"] or 0, row["task_id"]))
+
+
+def _command_preview(value: object, redactor: Redactor) -> str | None:
+    if not isinstance(value, str):
+        return None
+    # Scan the entire command before truncating, so a cut through a path cannot reveal it.
+    shown = value if redactor.level in ("local", "raw") else redactor(value)
+    return " ".join(_CONTROL_RE.sub(" ", shown).split())[:60]
+
+
+def _age_or_unknown(value: object) -> str:
+    return _age(value) if isinstance(value, (int, float)) else "-"
 
 
 def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
              background: bool = True, live_kinds: dict[str, str] | None = None,
-             read_deadline: float | None = None, read_state: dict | None = None) -> dict:
+             read_deadline: float | None = None, read_state: dict | None = None,
+             failed: bool = False, inventory=None) -> dict:
     """docs/DESIGN.md 4.14.4: the status of one session, as a dict (`--json` prints it)."""
     stamp = now()
     follower = live.SessionFollower(main_path, jobs_root=jobs_root, now=now, caller_session=None)
@@ -451,7 +520,8 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
     rows: list[dict] = []
     counts = {"running": 0, "returned": 0, "interrupted": 0, "failed": 0, "waiting": 0,
               "unknown": 0}
-    ended = stalls.session_ended(main_path)  # then nothing of it runs (field test 2026-11-18)
+    ended = stalls.session_ended(main_path, inventory.live_ids) if inventory is not None \
+        else stalls.session_ended(main_path)  # then nothing of it runs (field test 2026-11-18)
     for agent_id in follower._agent_ids():
         sub = follower.subs.get(agent_id)
         facts = sub.facts if sub is not None else None
@@ -517,6 +587,7 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
         if kinds.get(follower.main_path.stem) == "bg" and not follower.main.unlinked_launches \
                 and len(follower.main.workers) < workers.WORKERS_KEPT:
             background_rows["launched"] = len(follower.main.workers)
+    failed_rows = _failed_commands(follower.main, stamp) if failed else []
     return {
         "session": follower.public_id, "counts": counts,
         "subagents": rows,
@@ -524,6 +595,9 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
             _workflow(follower.main, run_id) for run_id in sorted(follower.main.workflows)
         ],
         "commands": _commands(follower.main, stamp),
+        **({"failed_commands": failed_rows[:50],
+            "failed_commands_omitted": max(0, len(failed_rows) - 50)}
+           if failed else {}),
         # never from cached facts alone when this read failed or stopped short
         "stalled": None if not read_complete else stalls.session_stall(
             follower.main, session_id=follower.main_path.stem,
@@ -655,8 +729,10 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
                 text = (f"returned, but {_plural(n, 'file')} its prompt asked for "
                         f"{'is' if n == 1 else 'are'} missing")
             else:
-                shown = ", ".join(redactor.display_path(p) for p in claim.get("missing", []))
+                shown = ", ".join(claim.get("missing", []))
                 text = f"returned, but its prompt asked for {shown}, which is missing"
+                # --local promises the actual missing paths; do not scan the rendered row again.
+                fixed.add(len(lines))
             lines.append(_row("CLAIM", f"{row['agent']}  {text}"))
         listed += len(lines) > before
     completed = 0
@@ -690,6 +766,19 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
         lines.append(_row("COMMANDS", f"{sum(command_counts.values())} in the background: "
                                       f"{', '.join(parts)}; status checks only whether they "
                                       f"still write"))
+        silent = [row for row in commands.get("running") or []
+                  if row.get("silent") or (not row.get("quiet_by_design")
+                                            and row.get("silent_seconds") is not None
+                                            and row["silent_seconds"] >= stalls.SILENT_SECONDS)]
+        silent.sort(key=lambda row: -(row.get("launched_seconds") or 0))
+        for row in silent[:10]:
+            fixed.add(len(lines))  # preview already redacted; native task ids stay visible
+            lines.append(_row("", f"{row['task_id']}  silent "
+                              f"{_age_or_unknown(row.get('silent_seconds'))}, launched "
+                              f"{_age_or_unknown(row.get('launched_seconds'))} ago: "
+                              f"{_command_preview(row.get('command'), redactor) or '-'}"))
+        if len(silent) > 10:
+            lines.append(_row("", f"... and {len(silent) - 10} more"))
     stall = snap.get("stalled")
     if stall:
         # idle on a command that will not end; nothing native says so
@@ -741,6 +830,9 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
             session = entry.get("session_id") if redactor.level == "raw" else entry["session"]
             if not session:
                 continue
+            word = entry["state"].upper()
+            if entry.get("launcher_missing"):
+                word += " (its launcher has no live process)  "
             label = ""
             if named:
                 cwd = _shown_cwd(entry.get("cwd"), redactor.level)
@@ -755,11 +847,11 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
                     what += f" {_age(stall['silent_seconds'])}"
                 if stall.get("waiting_on_stdin"):
                     what += ", waiting on stdin"
-                lines.append(_row("STALLED", f"{session}{label}  idle {_age(entry['age_seconds'])}"
+                lines.append(_row(word, f"{session}{label}  idle {_age(entry['age_seconds'])}"
                                              f"; {what}  -> agent-postmortem status "
                                              f"{entry['session']}"))
             else:
-                lines.append(_row(entry["state"].upper(), f"{session}{label}  for "
+                lines.append(_row(word, f"{session}{label}  for "
                                                           f"{_age(entry['age_seconds'])}"
                                                           f"{_why(entry, named)}"))
             listed += 1
@@ -780,6 +872,22 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
         lines.append("  (stable aliases unavailable)")
     if listed and not named:
         lines.append(f"({HINT})")
+    for word in ("failed", "killed", "stopped"):
+        rows = [row for row in snap.get("failed_commands") or [] if row["end"] == word]
+        if not rows:
+            continue
+        lines.append(f"  {word.upper()} COMMANDS")
+        for row in rows:
+            fixed.add(len(lines))
+            code = row.get("exit_code")
+            reason = " (low memory)" if word == "killed" and row.get("low_memory") is True else ""
+            lines.append(_row("", f"{row['task_id']}  {word} "
+                              f"{_age_or_unknown(row.get('ended_seconds'))} ago{reason}, "
+                              f"exit {code if code is not None else '-'}: "
+                              f"{_command_preview(row.get('command'), redactor) or '-'}"
+                              + (" (grep found nothing?)" if row.get("grep_no_match") else "")))
+    if snap.get("failed_commands_omitted"):
+        lines.append(_row("", f"... and {snap['failed_commands_omitted']} more"))
     if redactor.level == "raw":
         return "\n".join(lines) + "\n"
     return "\n".join(line if index in fixed else redactor(line)
@@ -788,6 +896,7 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
 
 def _old_blocked(entry: dict) -> bool:
     return entry.get("state") == "blocked" and not entry.get("mine") \
+        and not entry.get("launcher_missing") \
         and (entry.get("age_seconds") or 0) > OLD_BLOCKED_SECONDS
 
 
@@ -836,6 +945,11 @@ def render_json(snap: dict, redactor: Redactor) -> str:
     shown["disclosure"] = redactor.level
     shown["document"] = "status"
     shown["background"].pop("launched", None)  # text only: `mine` on each row says the same
+    for command in (shown.get("commands") or {}).get("running") or []:
+        command.pop("command", None)  # internal text detail only, preserve the existing JSON
+        command.pop("quiet_by_design", None)
+    for command in shown.get("failed_commands") or []:
+        command["command"] = _command_preview(command.get("command"), redactor)
     named = redactor.level in ("local", "raw")
     for entry in shown["background"]["sessions"]:
         if redactor.level != "raw":
@@ -888,6 +1002,4 @@ def render_json(snap: dict, redactor: Redactor) -> str:
         if isinstance(claim, dict) and "missing" in claim:
             if redactor.level == "share":
                 claim["missing"] = len(claim["missing"])
-            elif redactor.level == "local":
-                claim["missing"] = [redactor.display_path(p) for p in claim["missing"]]
     return json.dumps(shown, sort_keys=True) + "\n"

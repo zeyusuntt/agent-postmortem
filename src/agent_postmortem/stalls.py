@@ -244,7 +244,9 @@ def command_state(task_id: str, shell: dict, now: float) -> dict:
         else None
     since = newest if newest is not None else launched
     quiet = max(0.0, now - since) if since is not None else None
-    waiting = stdin_line and quiet is not None and quiet >= STDIN_SECONDS
+    inspectable = bool(outputs) and not shell.get("unknown_outputs") and not uninspected
+    waiting = (stdin_line and inspectable and shell.get("stdin_supplied") is not True
+               and quiet is not None and quiet >= STDIN_SECONDS)
     # a command that starts with `sleep N` says it will be silent that long: the mark runs from the
     # end of the sleep. The stdin rule above reads its files, which do not sleep
     silence = quiet
@@ -254,8 +256,7 @@ def command_state(task_id: str, shell: dict, now: float) -> dict:
         silence = max(0.0, now - max(since, launched + sleep_first))
     # nothing to watch (no file named, an older Claude Code), an output that cannot be watched,
     # or one that could not be inspected now
-    silent_seconds = None if shell.get("unknown_outputs") or not outputs or uninspected \
-        else silence
+    silent_seconds = silence if inspectable else None
     # under a real timeout, or marked: silence is its normal state, and
     # only the stdin rule still speaks
     by_design = shell.get("quiet") is True
@@ -279,7 +280,10 @@ def command_state(task_id: str, shell: dict, now: float) -> dict:
         "launched_seconds": round(now - launched) if launched is not None else None,
         "silent_seconds": round(silent_seconds) if silent_seconds is not None else None,
         "silent": silent,
+        "quiet_by_design": by_design,
         "waiting_on_stdin": waiting,
+        "waits": shell.get("waits") if shell.get("waits") in ("a loop that sleeps", "caffeinate")
+        else None,
         "end_only": shell.get("end_only") if isinstance(shell.get("end_only"), str) else None,
         "recheck_seconds": max(5.0, min(options)) if options else None,
     }
@@ -298,29 +302,55 @@ def live_session_kind(session_id: str, sessions_root: Path) -> str | None:
     return live_sessions(sessions_root).get(session_id)
 
 
-def live_sessions(sessions_root: Path) -> dict[str, str]:
+def live_sessions(source: Path | SessionInventory) -> dict[str, str]:
     """Every session a live Claude Code process runs, by session id, with its `kind`. Signal 0
     shows only that a pid exists, not whose it is: a session file left by a crash whose pid was
     reused would read as live, so a STALLED reading also needs the job's own state to say
-    `working` (session_stall)."""
-    found: dict[str, str] = {}
+    `working` (session_stall). A caller's inventory reuses the same read."""
+    records = source.records if isinstance(source, SessionInventory) \
+        else live_session_records(source)
+    return {sid: data.get("kind") if isinstance(data.get("kind"), str) else "unknown"
+            for sid, data in records.items()}
+
+
+class SessionInventory:
+    __slots__ = ("records", "live_ids", "manager_records")
+
+    def __init__(self, records: dict[str, dict], live_ids: set[str] | None,
+                 manager_records: list[dict] | None = None):
+        self.records = records
+        self.live_ids = live_ids
+        self.manager_records = manager_records or []
+
+
+def session_inventory(sessions_root: Path) -> SessionInventory:
+    """Read once: usable live records and strict liveness, UNKNOWN if any record is unusable.
+    Partial records can identify a background session but never prove another session dead."""
+    found: dict[str, dict] = {}
+    managers: list[dict] = []
     try:
-        files = sorted(sessions_root.glob("*.json"))[:_SESSION_FILES_MAX]
+        if not sessions_root.is_dir():
+            return SessionInventory(found, None)
+        files = sorted(path for path in sessions_root.iterdir()
+                       if path.name.endswith(".json"))
     except OSError:
-        return found
-    for path in files:
+        return SessionInventory(found, None)
+    complete = len(files) <= _SESSION_FILES_MAX
+    for path in files[:_SESSION_FILES_MAX]:
         try:
             st = path.stat()
             if not stat.S_ISREG(st.st_mode) or st.st_size > _SESSION_FILE_BYTES:
+                complete = False
                 continue  # a pipe with no writer never answers a read
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeDecodeError):
+            complete = False
             continue
         session_id = data.get("sessionId") if isinstance(data, dict) else None
-        if not isinstance(session_id, str) or session_id in found:
-            continue
-        pid = data.get("pid")
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        pid = data.get("pid") if isinstance(data, dict) else None
+        if not isinstance(session_id, str) or not isinstance(pid, int) or isinstance(pid, bool) \
+                or pid <= 0:
+            complete = False
             continue
         try:
             os.kill(pid, 0)
@@ -329,10 +359,19 @@ def live_sessions(sessions_root: Path) -> dict[str, str]:
         except PermissionError:
             pass  # it exists, owned by someone else
         except (OSError, OverflowError):  # a pid too large for the C int is no live pid
+            complete = False
             continue
-        kind = data.get("kind")
-        found[session_id] = kind if isinstance(kind, str) else "unknown"
-    return found
+        found.setdefault(session_id, data)
+        # Send delivery additionally requires a process file named for its own pid.
+        if path.stem == str(pid):
+            managers.append(data)
+    return SessionInventory(found, set(found) if complete else None, managers)
+
+
+def live_session_records(sessions_root: Path) -> dict[str, dict]:
+    """The live session records, including a background session's own jobId. No job lookup
+    substitutes for that id when finding the session that launched it."""
+    return session_inventory(sessions_root).records
 
 
 def live_session_ids(sessions_root: Path) -> set[str] | None:
@@ -340,39 +379,7 @@ def live_session_ids(sessions_root: Path) -> set[str] | None:
     folder, one that cannot be listed, more files in it than are read, or a file that cannot be
     read as a session record, since that one may be the session asked about. A record with a
     dead pid is read and holds nothing."""
-    try:
-        if not sessions_root.is_dir():
-            return None
-        # iterdir raises on a folder that cannot be listed; glob would swallow it and read as empty
-        files = sorted(path for path in sessions_root.iterdir() if path.name.endswith(".json"))
-    except OSError:
-        return None
-    if len(files) > _SESSION_FILES_MAX:
-        return None
-    held: set[str] = set()
-    for path in files:
-        try:
-            st = path.stat()
-            if not stat.S_ISREG(st.st_mode) or st.st_size > _SESSION_FILE_BYTES:
-                return None  # a pipe with no writer never answers a read
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            return None
-        session_id = data.get("sessionId") if isinstance(data, dict) else None
-        pid = data.get("pid") if isinstance(data, dict) else None
-        if not isinstance(session_id, str) or not isinstance(pid, int) or isinstance(pid, bool) \
-                or pid <= 0:
-            return None
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            continue
-        except PermissionError:
-            pass  # it exists, owned by someone else
-        except (OSError, OverflowError):  # a pid too large for the C int: not a usable record
-            return None
-        held.add(session_id)
-    return held
+    return session_inventory(sessions_root).live_ids
 
 
 _UNSET = object()

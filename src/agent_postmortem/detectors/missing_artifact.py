@@ -4,8 +4,8 @@ DESIGN.md 4.3, 4.13.4: info severity (D2), fires when an attempt's first user
 event names an absolute path it must write (a write/save/append/create/persist
 verb followed within 80 chars by a path ending .md/.json/.txt/.jsonl) and the
 path is not present at scan time. This is the only detector that touches
-anything outside the run directory, with claim_contradiction: one
-severity.absence() (an os.stat) on the named path and nothing else. The
+anything outside the run directory, with claim_contradiction: filesystem
+metadata checks on the named path, its host root and folder-pattern matches. The
 check is `observed_later`: the file may have existed when the run ended and
 been moved or removed since, and the finding's title says so. The `verified`
 metric records whether the path is under the home directory or /tmp.
@@ -14,7 +14,9 @@ rule_id: R-ASSERT-ARTIFACT.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 
@@ -32,7 +34,9 @@ _MAX_GAP = 80
 # extensions. (v0.4, 4.14.2) The path must start a token: a slash inside a
 # relative path (`data/v2/x.json`), after a placeholder (`<vault>/x.md`,
 # `${OUT}/x.md`, `{out}/x.md`, `$(pwd)/x.md`) or after `~` is not an
-# absolute path the prompt names; on the reference
+# absolute path the prompt names. A quote or closing bracket can also end
+# a relative prefix; an opening quote is consumed outside the path capture.
+# On the reference
 # corpus those were the false matches of this rule. The path itself is not
 # length-limited, only its start. The trailing (?!...) boundary keeps a
 # longer filename that merely contains one of the extensions
@@ -41,7 +45,7 @@ _MAX_GAP = 80
 # sentence right after the path ("... to /tmp/x/report.md.") does not count
 # as that longer name.
 _ARTIFACT_PATH_RE = re.compile(
-    r"""\b(?:write|save|append|create|persist)\b.{0,80}?(?<![\w.~<>/}){$-])"""
+    r"""\b(?:write|save|append|create|persist)\b.{0,80}?(?<![\w.~<>/}){$\]`"'-])[`"']?"""
     r"""(/[^\s,;:"'()]+\.(?:md|json|txt|jsonl))(?![A-Za-z0-9_-]|\.[A-Za-z0-9_])""",
     re.IGNORECASE | re.DOTALL,
 )
@@ -132,11 +136,106 @@ _TEMPLATE_RE = re.compile(r"[<>*{}$]")
 # `reply-N.json for N 1 to 4` names no one file. A capital placeholder as a
 # whole word of the file name; `README.md`, `Xray-N1.json` and `run-X7.log` are names.
 _PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9])(?:N{1,3}|X{1,3}|K|ID)(?![A-Za-z0-9])")
+_FOLDER_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{1,3}(?![A-Za-z0-9])")
+
+
+def _omitted_template(path: str) -> bool:
+    return _TEMPLATE_RE.search(path) is not None \
+        or _PLACEHOLDER_RE.search(path.rsplit("/", 1)[-1]) is not None
 
 
 def is_placeholder(path: str) -> bool:
-    """`reply-N.json`: a capital placeholder as a whole word of the file name."""
-    return _PLACEHOLDER_RE.search(path.rsplit("/", 1)[-1]) is not None
+    """A template, filename placeholder, or short capital word in any folder segment."""
+    return _omitted_template(path) or any(
+        _FOLDER_PLACEHOLDER_RE.search(part) for part in path.split("/")[:-1]
+    )
+
+
+def _folder_pattern_state(target: Path) -> str:
+    """Expand only placeholder folder segments, retaining errors that glob hides.
+
+    A branch that cannot be listed or checked leaves the result unknown unless another branch
+    supplies a file. Traversal has the fixed depth of the named path, with no recursive glob.
+    """
+    unknown = False
+    try:
+        # Honor the filesystem's own name lookup before case-sensitive wildcard expansion.
+        # A known regular file also needs no directory listing to satisfy the obligation.
+        if stat.S_ISREG(target.stat().st_mode):
+            return "present_now"
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except (OSError, ValueError):
+        unknown = True
+    candidates = [Path(target.anchor)]
+    for part in target.parts[1:-1]:
+        if not _FOLDER_PLACEHOLDER_RE.search(part):
+            candidates = [parent / part for parent in candidates]
+            continue
+        # Only placeholder words become wildcards. Brackets and every other literal character
+        # keep their path meaning, and a wildcard does not include hidden folders by default.
+        pattern = re.compile(".*".join(
+            re.escape(piece) for piece in _FOLDER_PLACEHOLDER_RE.split(part)
+        ), re.DOTALL)
+        expanded: list[Path] = []
+        for parent in candidates:
+            try:
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if entry.name.startswith(".") and not part.startswith("."):
+                            continue
+                        if pattern.fullmatch(entry.name):
+                            expanded.append(parent / entry.name)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, ValueError):
+                unknown = True
+        candidates = expanded
+    for parent in candidates:
+        try:
+            if stat.S_ISREG((parent / target.name).stat().st_mode):
+                return "present_now"
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            unknown = True
+    return "unknown" if unknown else "absent_now"
+
+
+def artifact_absence(path: str, cwd: str | None = None) -> str | None:
+    """Check a prompt output on this host; None means it names no checkable host file.
+
+    Folder placeholders remain obligations unless an existing file matches their glob. The
+    original pattern is retained by callers when no file matches, including cached outputs.
+    Journal report_path checks have their own semantics and do not use this helper.
+    """
+    if _omitted_template(path):
+        return None
+    target = Path(path)
+    if not target.is_absolute():
+        try:
+            target = (Path(cwd) / target if cwd is not None else target).absolute()
+        except OSError:
+            return "unknown"
+    if target.is_absolute():
+        # A container's root or a truncated root-level filename is not a host obligation.
+        if len(target.parts) < 3:
+            return None
+        try:
+            if not Path(target.anchor, target.parts[1]).is_dir():
+                return None
+        except OSError:
+            return "unknown"
+    folders = target.parts[:-1]
+    if any(_FOLDER_PLACEHOLDER_RE.search(part) for part in folders):
+        state = _folder_pattern_state(target)
+        if state != "absent_now":
+            return state
+        state = severity_rules.absence(str(target))
+        # The literal pattern can itself be a directory. Only a file satisfies the output;
+        # an inaccessible target still retains absence()'s uncheckable state.
+        return "absent_now" if state == "present_now" else state
+    return severity_rules.absence(str(target))
 
 
 def artifact_paths(text: str) -> list[str]:
@@ -147,7 +246,7 @@ def artifact_paths(text: str) -> list[str]:
         preceding = text[max(0, match.start() - _NEGATION_WINDOW):match.start()]
         if _NEGATION_RE.search(preceding):
             continue
-        if _TEMPLATE_RE.search(match.group(1)) or is_placeholder(match.group(1)):
+        if _omitted_template(match.group(1)):
             continue  # a template (<case>, {id}, *, $VAR, reply-N.json) names no one file
         paths.append(match.group(1))
     return paths
@@ -165,8 +264,8 @@ class MissingArtifact:
             if event is None:
                 continue
             for path_str in artifact_paths(event.text):
-                state = severity_rules.absence(path_str)
-                if state == "present_now":
+                state = artifact_absence(path_str)
+                if state is None or state == "present_now":
                     continue
                 verified = _is_under_allowed_root(Path(path_str))
                 severity = severity_rules.resolve(

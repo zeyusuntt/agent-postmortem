@@ -24,8 +24,15 @@ _REF = re.compile(r" \[[^\[\]\r\n]*\]$")
 _NUMBER = re.compile(r" \(\d+\)$")
 
 
-def manager(main_path: Path) -> dict | None:
+def manager(main_path: Path, *, inventory=None) -> dict | None:
     """The manager's own live process record, never a worker job's bridge id."""
+    if inventory is not None:
+        for data in inventory.manager_records:
+            if data.get("sessionId") == main_path.stem:
+                found = _manager(data)
+                if found is not None:
+                    return found
+        return None
     try:
         files = sorted(stalls.default_sessions_root(main_path).glob("*.json"))[:200]
     except OSError:
@@ -46,18 +53,24 @@ def manager(main_path: Path) -> dict | None:
                 os.kill(pid, 0)
             except PermissionError:
                 pass
-            name = data.get("name")
-            if not isinstance(name, str) or not name.strip():
-                continue
-            addresses = []
-            for key, prefix in (("messagingSocketPath", "uds:"), ("bridgeSessionId", "bridge:")):
-                value = data.get(key)
-                if isinstance(value, str) and value:
-                    addresses.append(prefix + value)
-            return {"name": _normal(name), "addresses": addresses}
+            found = _manager(data)
+            if found is not None:
+                return found
         except (OSError, ValueError, UnicodeError, RecursionError):
             continue
     return None
+
+
+def _manager(data: dict) -> dict | None:
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    addresses = []
+    for key, prefix in (("messagingSocketPath", "uds:"), ("bridgeSessionId", "bridge:")):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            addresses.append(prefix + value)
+    return {"name": _normal(name), "addresses": addresses}
 
 
 def _normal(name: str) -> str:
@@ -150,11 +163,12 @@ def line(notice: dict, now: float) -> str:
             f'so this session never got it: claude logs {notice["short"]}')
 
 
-def refresh(record: dict, main_path: Path, jobs: dict[str, dict], *, deadline: float) -> list[dict]:
+def refresh(record: dict, main_path: Path, jobs: dict[str, dict], *, deadline: float,
+            inventory=None) -> list[dict]:
     """Rebase and read one queued worker under the delivery lock. No message or raw target is
     stored. A notice holds the cursor at its result until told; uses spanning reads keep only
     a digest, target class and timestamp. An over-limit line waits for the next state change."""
-    own = manager(main_path)
+    own = manager(main_path, **({"inventory": inventory} if inventory is not None else {}))
     if own is None:
         return []  # no named live manager: do not consume sends
     history = record.get("worker_send_addresses")

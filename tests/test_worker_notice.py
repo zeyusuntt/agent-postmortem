@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from live_helpers import FAKE_UUID, tool_result, tool_use, user, write_jsonl
+from live_helpers import FAKE_UUID, assistant_text, tool_result, tool_use, user, write_jsonl
 from test_live_session import SLUG
 
 from agent_postmortem import hook_gate, hooks_cli, live, state, workers
@@ -625,9 +625,65 @@ def _with_a_stall(m: Manager, tmp_path, monkeypatch) -> None:
 
     m.job(state="working", mtime_ago=40 * 60, created_ago=7200)
     (m.main.parent / f"{SHORT}-0000-4000-8000-000000000000.jsonl").write_text("{}\n")
-    monkeypatch.setattr(status, "_job_stall", lambda main, now, kinds, deadline=None: {
+    monkeypatch.setattr(status, "_job_stall", lambda main, now, kinds, deadline=None, inventory=None: {
         "idle_seconds": 2400, "commands": 1, "waiting_on_stdin": 0, "silent_seconds": 2400,
         "task_ids": ["b00000001"]})
+
+
+@pytest.mark.parametrize("idle_minutes,output_age,expected", [
+    pytest.param(31, None, True, id="silent-at-31m"),
+    pytest.param(29, None, False, id="not-yet-30m"),
+    pytest.param(31, 60, False, id="output-written-1m-ago"),
+])
+def test_manager_notice_for_timeout_backgrounded_bash(
+        tmp_path, monkeypatch, capsys, idle_minutes, output_age, expected):
+    """Claude Code 2.1.318's timeout result, through the real manager hook and stall read."""
+    idle = idle_minutes * 60
+    m = Manager(tmp_path, launched_ago=idle + 180)
+    m.launched(ago=idle + 180)
+    m.job(state="working", tempo="idle", created_ago=idle + 180, mtime_ago=idle,
+          inFlight={"tasks": 1, "kinds": ["local_bash"]})
+    session_id = f"{SHORT}-0000-4000-8000-000000000000"
+    output = tmp_path / "tasks" / "b1a2b3c4d.output"
+    output.parent.mkdir()
+    output.touch()
+    stamp = time.time() - (idle + 125 if output_age is None else output_age)
+    if output_age is not None:
+        output.write_text("still working\n", encoding="utf-8")
+    os.utime(output, (stamp, stamp))
+    ended = _ago(idle)
+    entries = [
+        user(None, _ago(idle + 170), "start"),
+        tool_use(None, _ago(idle + 125), "toolu_hang", "Bash", {"command": "sh hang.sh"}),
+        tool_result(None, _ago(idle + 5), "toolu_hang",
+                    "Command did not complete within its 120s timeout and was moved to the "
+                    f"background (ID: b1a2b3c4d). Output is being written to: {output}",
+                    toolUseResult={"interrupted": False, "backgroundTaskId": "b1a2b3c4d",
+                                   "timedOutAfterMs": 120000, "stdout": "", "stderr": ""}),
+        assistant_text(None, ended, "waiting for the command"),
+        {"type": "system", "subtype": "turn_duration", "durationMs": 125000,
+         "timestamp": _iso(ended)},
+    ]
+    for entry in entries:
+        entry.update(sessionId=session_id, version="2.1.318")
+    transcript = write_jsonl(m.main.parent / f"{session_id}.jsonl", entries)
+    os.utime(transcript, (ended.timestamp(), ended.timestamp()))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / f"{os.getpid()}.json").write_text(json.dumps(
+        {"pid": os.getpid(), "sessionId": session_id, "kind": "bg"}), encoding="utf-8")
+
+    text = _hook(monkeypatch, capsys, m)
+    if expected:
+        assert text == (
+            f"WORKER night-run ({SHORT}) idle 31m: its background command's output has not "
+            "changed. It may be hung or writing elsewhere, and only its end would wake the "
+            f"worker. Check before stopping it: claude attach {SHORT}")
+        gate = json.loads(hook_gate._gate_path(str(m.main)).read_bytes())
+        assert gate["workers"][SHORT][2] == f"working/{workers.STALLED}/"
+        assert _hook(monkeypatch, capsys, m) == ""
+    else:
+        assert text == ""
 
 
 def test_a_worker_idle_on_a_silent_command_is_told_once(tmp_path, monkeypatch, capsys):
@@ -662,7 +718,7 @@ def test_a_worker_waiting_on_stdin_is_said_to_be_stalled_outright(tmp_path, monk
     m.launched(ago=7200)
     assert _hook(monkeypatch, capsys, m) == ""
     _with_a_stall(m, tmp_path, monkeypatch)
-    monkeypatch.setattr(status, "_job_stall", lambda main, now, kinds, deadline=None: {
+    monkeypatch.setattr(status, "_job_stall", lambda main, now, kinds, deadline=None, inventory=None: {
         "idle_seconds": 2400, "commands": 1, "waiting_on_stdin": 1, "silent_seconds": 2400,
         "task_ids": ["b00000001"]})
     gate = hook_gate._gate_path(str(m.main))
@@ -934,7 +990,7 @@ def test_the_stall_turn_is_kept_in_the_gate(tmp_path, monkeypatch, capsys):
     m.launched(ago=7200)
     m.job(state="working", created_ago=7200, mtime_ago=7000)
     (m.main.parent / f"{SHORT}-0000-4000-8000-000000000000.jsonl").write_text("{}\n")
-    monkeypatch.setattr(status, "_job_stall", lambda main, now, kinds, deadline=None: None)
+    monkeypatch.setattr(status, "_job_stall", lambda main, now, kinds, deadline=None, inventory=None: None)
     assert _hook(monkeypatch, capsys, m) == ""
     gate = json.loads(hook_gate._gate_path(str(m.main)).read_bytes())
     assert gate["stall_turn"] == 1

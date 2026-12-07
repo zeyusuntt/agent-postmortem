@@ -214,9 +214,10 @@ def test_fc7_w2_a_title_with_no_parts_still_goes_through_the_scanner(level):
 # --- end to end: a session whose prompt names a path with backquotes ------------------------------------
 
 E2E_PATHS = [
-    pytest.param("/srv/Zqa`Zqb/Zqc/notes.md", id="one_backquote"),
-    pytest.param("/srv/Zqa``Zqb```Zqc/notes.md", id="several_backquotes"),
-    pytest.param("/srv/Zqa/Zqb/Zqc/notes.md", id="plain"),
+    # under /var, a root every host has: a path whose root is missing is not a host file (4.14.2)
+    pytest.param("/var/Zqa`Zqb/Zqc/notes.md", id="one_backquote"),
+    pytest.param("/var/Zqa``Zqb```Zqc/notes.md", id="several_backquotes"),
+    pytest.param("/var/Zqa/Zqb/Zqc/notes.md", id="plain"),
 ]
 
 

@@ -857,3 +857,290 @@ def test_status_says_why_a_command_ending_in_tail_is_silent(tmp_path):
     from agent_postmortem.redact import Redactor
     text = status.render_text(snap, Redactor())
     assert "silent 31m, tail prints only at its end)" in text, text
+
+
+# Shell scripts are read once with the Bash call, never run.
+def _script_facts(s, invocation, body, name="work.sh"):
+    script = s.cwd / name
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(body, encoding="utf-8")
+    s.launch(invocation)
+    facts = live.MainFacts()
+    facts.update(s.entries)
+    return facts, script
+
+
+def test_script_append_progress_is_watched_before_terminal_output(tmp_path):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, "./work.sh",
+                            "#!/bin/bash\nrun-step >> progress.log 2>&1\necho done\n")
+    now = LAUNCH + timedelta(hours=2)
+    progress = s.file("progress.log", "step 7\n", at=now - timedelta(minutes=1))
+    shell = facts.shells[TASK]
+    assert str(progress) in shell["outputs"]
+    assert not shell.get("end_only")
+    command = stalls.command_state(TASK, shell, now.timestamp())
+    assert command["silent_seconds"] == 60
+    assert command["silent"] is False
+
+
+@pytest.mark.parametrize("invocation", ["./work.sh arg", "bash work.sh arg",
+                                          "sh -eu work.sh arg", "zsh -f work.sh arg",
+                                          "bash -- work.sh arg > launch.log 2>&1"])
+def test_single_script_invocations_read_the_marker(tmp_path, invocation):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, invocation, "#!/bin/sh\n# postmortem: silent-wait\nrun-work\n")
+    assert facts.shells[TASK].get("quiet") is True
+
+
+@pytest.mark.parametrize("kind", ["relative", "absolute"])
+def test_direct_script_paths_with_a_slash_read_the_marker(tmp_path, kind):
+    s = Session(tmp_path)
+    (s.cwd / "tools").mkdir()
+    path = "tools/work.sh" if kind == "relative" else str(s.cwd / "tools" / "work.sh")
+    facts, _ = _script_facts(s, f"{path} arg", "# postmortem: silent-wait\n", "tools/work.sh")
+    assert facts.shells[TASK].get("quiet") is True
+
+
+@pytest.mark.parametrize("redirect", ["> out.log", ">> out.log", "&> out.log", "&>> out.log",
+                                       "2> out.log", "2>> out.log", "exec > out.log"])
+def test_script_literal_redirect_variants_are_watched(tmp_path, redirect):
+    s = Session(tmp_path)
+    line = redirect if redirect.startswith("exec ") else f"run-work {redirect}"
+    facts, _ = _script_facts(s, "./work.sh", f"#!/bin/bash\n{line}\n")
+    assert str(s.cwd / "out.log") in facts.shells[TASK]["outputs"]
+
+
+@pytest.mark.parametrize("change", ["cd sub", "pushd sub", "builtin cd sub",
+                                    '"cd" sub', "'cd' sub", r"c\d sub", r"\cd sub",
+                                    '"pushd" sub', "'pushd' sub", r"push\d sub", r"\pushd sub",
+                                    '"popd"', "'popd'", r"pop\d", r"\popd"])
+def test_script_directory_changes_leave_only_absolute_outputs(tmp_path, change):
+    s = Session(tmp_path)
+    absolute = s.cwd / "absolute.log"
+    facts, _ = _script_facts(s, "./work.sh", f"echo a >> before.log\n{change}\n"
+                            f"echo b >> after.log\necho c >> {absolute}\n")
+    assert facts.shells[TASK]["outputs"] == [str(s.task_output), str(absolute)]
+
+
+@pytest.mark.parametrize("target", ["$LOG", '"$LOG"', '`pick-log`', "*.log", "/dev/null"])
+def test_script_nonliteral_outputs_are_not_added(tmp_path, target):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, "./work.sh", f"echo x >> {target}\n")
+    assert facts.shells[TASK]["outputs"] == [str(s.task_output)]
+
+
+@pytest.mark.parametrize("size,quiet", [(256 * 1024, True), (256 * 1024 + 1, False)])
+def test_script_read_size_boundary(tmp_path, size, quiet):
+    s = Session(tmp_path)
+    prefix = "#!/bin/bash\n# postmortem: silent-wait\n"
+    facts, _ = _script_facts(s, "./work.sh", prefix + "#" * (size - len(prefix)))
+    assert bool(facts.shells[TASK].get("quiet")) is quiet
+
+
+@pytest.mark.parametrize("kind", ["directory", "fifo", "missing"])
+def test_nonregular_or_missing_script_preserves_existing_facts(tmp_path, kind):
+    s = Session(tmp_path)
+    script = s.cwd / "work.sh"
+    if kind == "directory":
+        script.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(script)
+    s.launch("./work.sh")
+    facts = live.MainFacts()
+    facts.update(s.entries)
+    assert facts.shells[TASK]["outputs"] == [str(s.task_output)]
+    assert not facts.shells[TASK].get("quiet")
+    assert not facts.shells[TASK].get("waits")
+
+
+def test_script_is_read_only_when_call_is_parsed(tmp_path):
+    s = Session(tmp_path)
+    facts, script = _script_facts(s, "./work.sh", "# postmortem: silent-wait\n")
+    script.write_text("run-work\n", encoding="utf-8")
+    restored = live.MainFacts.from_dict(facts.to_dict())
+    command = stalls.command_state(TASK, restored.shells[TASK], LAUNCH.timestamp() + 1900)
+    assert command["silent"] is False
+
+
+@pytest.mark.parametrize("invocation", ["bash -c work.sh", "bash -s work.sh", "bash -ec work.sh",
+                                          "echo work.sh", "./work.sh; run-other",
+                                          "./work.sh && run-other"])
+def test_script_mentions_and_shell_code_options_are_not_invocations(tmp_path, invocation):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, invocation, "# postmortem: silent-wait\n")
+    assert not facts.shells[TASK].get("quiet")
+
+
+def test_unreadable_script_preserves_existing_facts(tmp_path, monkeypatch):
+    from agent_postmortem import commands
+    s = Session(tmp_path)
+    script = s.file("work.sh", "# postmortem: silent-wait\n")
+    original_open = os.open
+
+    def denied(path, flags, *args, **kwargs):
+        if os.path.normpath(path) == str(script):
+            raise PermissionError("script is not readable")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(commands.os, "open", denied)
+    s.launch("./work.sh")
+    facts = live.MainFacts()
+    facts.update(s.entries)
+    assert not facts.shells[TASK].get("quiet")
+    assert facts.shells[TASK]["outputs"] == [str(s.task_output)]
+
+
+def test_script_swapped_for_a_fifo_before_open_is_not_read(tmp_path, monkeypatch):
+    from agent_postmortem import commands
+    s = Session(tmp_path)
+    script = s.file("work.sh", "# postmortem: silent-wait\n")
+    fifo = s.cwd / "pipe"
+    os.mkfifo(fifo)
+    original_open = os.open
+    seen_flags = []
+
+    def swapped(path, flags, *args, **kwargs):
+        if os.path.normpath(path) == str(script):
+            seen_flags.append(flags)
+            return original_open(fifo, flags, *args, **kwargs)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(commands.os, "open", swapped)
+    s.launch("./work.sh")
+    facts = live.MainFacts()
+    facts.update(s.entries)
+    assert seen_flags == [os.O_RDONLY | os.O_NONBLOCK]
+    assert not facts.shells[TASK].get("quiet")
+
+
+def test_first_program_with_a_non_shell_shebang_is_not_read_as_shell(tmp_path):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, "./worker tools/work.sh",
+                            "#!/usr/bin/env python3\n# postmortem: silent-wait\n", "worker")
+    assert not facts.shells[TASK].get("quiet")
+
+
+@pytest.mark.parametrize("body", ["sleep 7200\n", "timeout 7200 run-work\n"])
+def test_script_timer_or_timeout_without_marker_does_not_make_it_quiet(tmp_path, body):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, "./work.sh", "#!/bin/sh\n" + body)
+    command = stalls.command_state(TASK, facts.shells[TASK], LAUNCH.timestamp() + 1900)
+    assert command["silent"] is True
+    assert not facts.shells[TASK].get("sleep_first")
+
+
+@pytest.mark.parametrize("invocation", [
+    './work.sh "$INPUT"', 'bash -eu work.sh "$INPUT"',
+    './work.sh *.txt ${INPUT:-default} ~ {one,two}',
+    './work.sh "$(printf value)"', './work.sh $(printf value)',
+    './work.sh `printf value`', './work.sh $((1+2))',
+    'bash --noprofile --norc -e work.sh "$INPUT"',
+])
+def test_known_script_with_expanded_arguments_keeps_marker_and_progress(tmp_path, invocation):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, invocation, "#!/bin/bash\n# postmortem: silent-wait\n"
+                            "run-work >> progress.log 2>&1\n")
+    shell = facts.shells[TASK]
+    assert shell.get("quiet") is True
+    assert str(s.cwd / "progress.log") in shell["outputs"]
+    assert bool(shell.get("unknown_outputs")) is live.command_outputs(invocation, str(s.cwd))[1]
+
+
+@pytest.mark.parametrize("invocation", [
+    './work.sh "$INPUT', './work.sh (', './work.sh >',
+    './work.sh "$INPUT" && other', './work.sh "$INPUT" &',
+    './work.sh $(printf value', './work.sh `printf value',
+    'bash "$SCRIPT" "$INPUT"', 'bash -$FLAGS work.sh "$INPUT"',
+    './work*.sh "$INPUT"', 'bash -c work.sh "$INPUT"',
+    'bash -s work.sh "$INPUT"', 'bash --rcfile work.sh "$INPUT"',
+])
+def test_script_argument_support_still_rejects_uncertain_invocations(tmp_path, invocation):
+    s = Session(tmp_path)
+    facts, _ = _script_facts(s, invocation, "# postmortem: silent-wait\necho x > progress.log\n")
+    assert not facts.shells[TASK].get("quiet")
+    assert str(s.cwd / "progress.log") not in facts.shells[TASK]["outputs"]
+
+# Field report: an informational stdin line is not proof that stdin is still open.
+SAFE_FIELD = ("perl -e 'alarm 3000; exec @ARGV' codex exec --skip-git-repo-check "
+              '-s read-only --json -o closing.txt "$(cat prompt.md)" '
+              '< /dev/null > run.jsonl 2> run.err')
+
+
+@pytest.mark.parametrize("command", [
+    SAFE_FIELD,
+    "codex exec x < /dev/null > run.err",
+    "codex exec x 0< prompt.md > run.err",
+    "codex exec x <<'EOF' > run.err\nreview\nEOF",
+    "codex exec x <<-'EOF' > run.err\nreview\nEOF",
+    "codex exec x <<< 'review' > run.err",
+    "codex exec x 0<&3 > run.err",
+    "codex exec x 0>&- > run.err",
+    "codex exec x <> prompt.md > run.err",
+    "cat prompt.md | codex exec - > run.err",
+    "cat prompt.md |& codex exec - > run.err",
+    "exec </dev/null; codex exec x > run.err",
+    "if true; then codex exec x > run.err; fi </dev/null",
+])
+def test_supplied_stdin_is_a_cached_launch_fact_and_never_a_stdin_stall(tmp_path, command):
+    s = Session(tmp_path).launch(command)
+    s.file("run.err", STDIN_LINE)
+    s.file("run.jsonl", "progress\n")
+    facts = live.MainFacts()
+    facts.update(s.entries[:-1])
+    assert facts.pending_bash["toolu_sh1"].get("stdin_supplied") is True
+    facts = live.MainFacts.from_dict(json.loads(json.dumps(facts.to_dict())))
+    facts.update(s.entries[-1:])
+    facts = live.MainFacts.from_dict(json.loads(json.dumps(facts.to_dict())))
+    assert facts.shells[TASK]["stdin_supplied"] is True
+    state = stalls.command_state(TASK, facts.shells[TASK], _at(LAUNCH) + 150)
+    assert state["waiting_on_stdin"] is False and state["silent"] is False
+    # A redirect inside a substitution and a pipe out of codex do not supply its stdin.
+    open_facts = live.MainFacts()
+    open_facts._bash_call("open", {"command": "codex exec $(cat </dev/null) | tail -5"},
+                          str(s.cwd), _at(LAUNCH))
+    assert open_facts.pending_bash["open"]["stdin_supplied"] is False
+
+
+@pytest.mark.parametrize("command", [
+    "printf ready </dev/null; codex exec review > run.err",
+    "codex exec first </dev/null; codex exec review > run.err",
+    "codex exec first > run.err; codex exec review </dev/null",
+    "codex exec first <<}\nprompt\n}\ncodex exec second >run.err",
+])
+def test_unrelated_redirect_does_not_hide_a_stdin_stall(tmp_path, command):
+    s = Session(tmp_path).launch(command)
+    s.file("run.err", STDIN_LINE)
+    facts = live.MainFacts()
+    facts.update(s.entries)
+    shell = facts.shells[TASK]
+    assert shell["stdin_supplied"] is False
+    observed = stalls.command_state(TASK, shell, _at(LAUNCH) + 150)
+    assert observed["waiting_on_stdin"] is True and observed["silent"] is True
+
+
+@pytest.mark.parametrize("case", ["unknown", "missing", "nonregular", "unreadable"])
+def test_stdin_stall_requires_every_output_to_be_inspectable(tmp_path, monkeypatch, case):
+    s = _field(tmp_path)
+    shell = {"ts": _at(LAUNCH), "outputs": [str(s.cwd / "review.log")]}
+    if case == "unknown":
+        shell["unknown_outputs"] = True
+    elif case == "missing":
+        shell["outputs"].append(str(s.cwd / "missing.log"))
+    elif case == "nonregular":
+        shell["outputs"].append(str(s.cwd))
+    else:
+        extra = s.file("unreadable.log", "progress\n")
+        shell["outputs"].append(str(extra))
+        real_tail = stalls._last_line
+        monkeypatch.setattr(stalls, "_last_line", lambda path, size:
+                            stalls._UNREADABLE if path == str(extra) else real_tail(path, size))
+    state = stalls.command_state(TASK, shell, _at(LAUNCH) + 150)
+    assert state["waiting_on_stdin"] is False and state["silent"] is False
+    assert state["silent_seconds"] is None
+    # Fresh activity in a second, fully inspectable output suppresses stdin too.
+    fresh = s.file("fresh.log", "progress\n", LAUNCH + timedelta(seconds=140))
+    shell = {"ts": _at(LAUNCH), "outputs": [str(s.cwd / "review.log"), str(fresh)]}
+    assert stalls.command_state(TASK, shell, _at(LAUNCH) + 150)["waiting_on_stdin"] is False
+    shell["outputs"].pop()
+    assert stalls.command_state(TASK, shell, _at(LAUNCH) + 150)["waiting_on_stdin"] is True

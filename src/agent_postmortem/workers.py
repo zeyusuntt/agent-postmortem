@@ -68,6 +68,7 @@ ERROR = "error"
 UNKNOWN = "unknown"
 FAILED = "failed"
 STALLED = "stalled"
+LOW_MEMORY = "low_memory"
 TOOL_WAIT = "tool_wait"
 DELIVERED_WAITING = "delivered-waiting"
 DELIVERED = "delivered"
@@ -75,10 +76,11 @@ WORKING = "working"
 STOPPED = "stopped"  # by this session, or after it delivered: said nothing of
 STOPPED_OUTSIDE = "stopped-outside"  # before it finished, and by no command of this session
 CRASHED = "crashed"
+RESTART_LOOP = "restart-loop"
 GONE = "gone"
 
 TROUBLE = frozenset({PERMISSION, QUESTION, WAITING_PROMPT, ERROR, UNKNOWN, FAILED, STALLED,
-                     TOOL_WAIT, STOPPED_OUTSIDE, CRASHED, GONE})
+                     LOW_MEMORY, TOOL_WAIT, STOPPED_OUTSIDE, CRASHED, RESTART_LOOP, GONE})
 INFORMATION = frozenset({DELIVERED_WAITING, DELIVERED})
 # A gate row whose job can still end without a word of its own: the job file that disappears is a
 # worker gone. `crashed`, then `resuming` and `running` (read as `working` while `tempo` is active)
@@ -199,6 +201,8 @@ RESTART_NOTE = b"this session was automatically restarted after its process exit
 RESTART_STATES = frozenset({"resuming", "running"})
 RESTART_IDENTITIES = ("resuming/", "running/")
 _RESTART_TAIL_BYTES = 1 << 18
+LOOP_WINDOW_SECONDS = 900
+LOOP_RESTARTS = 3
 _SESSION_ID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]{7,63}")
 
 
@@ -213,31 +217,84 @@ def restarted_since(projects_root, data: dict, since: float,
     if data.get("state") not in RESTART_STATES \
             and not (pending and effective_state(data) == "working"):
         return None
+    times = _restart_times(projects_root, data)
+    when = times[-1] if times else None
+    return when if when is not None and when >= since else None
+
+
+def restart_times(projects_root, data: dict, since: float, now: float) -> list[float]:
+    """Native restart notes in this worker's last 15 minutes, after its launch less slack.
+    Like restarted_since, read only the last 256 KB of its own regular transcript file."""
+    lower = max(since, now - LOOP_WINDOW_SECONDS)
+    return sorted(when for when in _restart_times(projects_root, data) if lower <= when <= now)
+
+
+def _transcript_tail(projects_root, data: dict, *, metadata: dict | None = None) -> bytes:
+    """Only the last 256 KB of this worker's own regular transcript file."""
     session_id = data.get("sessionId")
     if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
-        return None
+        return b""
     try:
         found = sorted(Path(projects_root).glob(f"*/{session_id}.jsonl"))[:1]
-        if not found or not stat.S_ISREG(os.stat(found[0]).st_mode):
-            return None  # a FIFO with no writer would hold the open for ever
-        size = os.stat(found[0]).st_size
+        if not found:
+            return b""
+        info = os.stat(found[0])
+        if not stat.S_ISREG(info.st_mode):
+            return b""  # a FIFO with no writer would hold the open for ever
+        if metadata is not None:
+            metadata["mtime"] = info.st_mtime
         with found[0].open("rb") as handle:
-            handle.seek(max(0, size - _RESTART_TAIL_BYTES))
-            tail = handle.read(_RESTART_TAIL_BYTES)
+            handle.seek(max(0, info.st_size - _RESTART_TAIL_BYTES))
+            return handle.read(_RESTART_TAIL_BYTES)
     except OSError:
-        return None
-    for raw in reversed(tail.split(b"\n")):
+        return b""
+
+
+def _restart_times(projects_root, data: dict) -> list[float]:
+    times = []
+    for raw in _transcript_tail(projects_root, data).split(b"\n"):
         if RESTART_NOTE not in raw:
             continue
         try:
             entry = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(entry, dict) or entry.get("type") != "user" or not entry.get("isMeta"):
             continue  # the words quoted by someone, not the note
         when = _instant(entry.get("timestamp"))
-        return when if when is not None and when >= since else None
-    return None
+        if when is not None:
+            times.append(when)
+    return times
+
+
+# Claude Code's own words when it stops a background command for low memory (2.1.318)
+REAPED_WORDS = b"was stopped because the system is running low on memory"
+_PARTIAL_NOTICE_SECONDS = 120
+
+
+def reaped_notice_since(projects_root, data: dict, launch: float,
+                        handled: list[str] | tuple = (), *, now: float) -> bool:
+    """For the gate: an unrecorded notice since launch less slack, including a final line
+    still being written for up to 120 s. Only native notice word lines are JSON-decoded."""
+    metadata: dict = {}
+    tail = _transcript_tail(projects_root, data, metadata=metadata)
+    lines = tail.split(b"\n")
+    if lines[-1] and now - metadata["mtime"] <= _PARTIAL_NOTICE_SECONDS:
+        return True  # its notice words may not have been written yet
+    for raw in lines[:-1]:
+        if REAPED_WORDS not in raw:
+            continue
+        tasks = re.findall(rb"<task-id>\s*([a-z0-9]{1,32})\s*</task-id>", raw)
+        if tasks and all(task.decode("ascii") in handled for task in tasks):
+            continue
+        try:
+            entry = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        when = _instant(entry.get("timestamp")) if isinstance(entry, dict) else None
+        if when is not None and when >= launch - LAUNCH_SLACK_SECONDS:
+            return True
+    return False
 
 
 def gone_view(short: str, name: str | None) -> dict:
@@ -513,24 +570,36 @@ def is_silent_first_look(worker: dict) -> bool:
     return True
 
 
-def due(told: dict, observed: list[dict], finishes: dict | None = None
+def due(told: dict, observed: list[dict], finishes: dict | None = None,
+        loops: dict | None = None, commands: dict | None = None
         ) -> tuple[list[dict], dict[str, str]]:
     """Which observed workers must be told (trouble first, oldest change first) and which to
     record without a line. `told` is the live store's per-worker last identity (4.14.6 rule 3):
     a line is due when the observed identity differs from it and means something. `finishes` holds
     how many times each was told delivering since its last trouble: a worker that wakes on its
-    own cron finishes every hour, so its second finish says so and later ones are recorded
-."""
+    own cron finishes every hour, so its second finish says so and later ones are recorded.
+    `loops` holds counts actually delivered, and `commands` the low-memory task ids already
+    handled; both are rechecked under the same lock before rendering.
+    """
     lines: list[dict] = []
     quiet: dict[str, str] = {}
     finishes = finishes or {}
+    loops = loops if isinstance(loops, dict) else {}
+    commands = commands if isinstance(commands, dict) else {}
     for worker in observed:
         short = worker["short"]
+        handled = commands.get(short)
+        if worker.get("command_task") and isinstance(handled, list) \
+                and worker["command_task"] in handled:
+            continue  # rechecked under the delivery lock, across channels and later states
         known = told.get(short)
         if known == worker["identity"]:
             continue
         told_finishing = finishes.get(short, 0)
         if known is None and is_silent_first_look(worker):
+            quiet[short] = worker["identity"]
+        elif worker["class"] == RESTART_LOOP and isinstance(loops.get(short), int) \
+                and worker["loop_count"] < 2 * loops[short]:
             quiet[short] = worker["identity"]
         elif worker["class"] == DELIVERED and told_finishing >= 2:
             quiet[short] = worker["identity"]
@@ -594,6 +663,10 @@ def line(worker: dict) -> str:
         return f"{who} blocked {age}; {reason_words(cls)}: claude attach {short}"
     if cls == FAILED:
         return f"{who} failed {age} ago: claude logs {short}"
+    if cls == LOW_MEMORY:
+        return (f"{who} lost a background command {age} ago: Claude Code stopped it because the "
+                "system ran low on memory. The worker wakes with that notice; check that it "
+                f"reruns or reports the work: claude logs {short}")
     if cls == STALLED:
         if worker.get("stdin"):
             return (f"{who} stalled: idle {age} on a background command that waits on stdin, and "
@@ -609,6 +682,11 @@ def line(worker: dict) -> str:
     if cls == STOPPED_OUTSIDE:
         return (f"{who} was stopped {age} ago before it finished, not by a claude stop this "
                 f"session ran: claude logs {short}")
+    if cls == RESTART_LOOP:
+        span = age_text(worker["loop_span"])
+        return (f"{who} restarted {worker['loop_count']} times in {span}: something keeps ending "
+                f"its process, and each restart may run its last step again. Find what kills it "
+                f"before it repeats more work: claude logs {short}")
     if cls == CRASHED:
         return (f"{who} exited unexpectedly {age} ago. Claude Code restarts such a worker by "
                 f"itself, and it may run its last step again: claude logs {short}")
@@ -634,8 +712,26 @@ def save_told(record: dict, known, quiet: dict[str, str], shown: list[dict]) -> 
     table = {**table, **quiet, **{w["short"]: w["identity"] for w in shown}}
     restarts = record.get("worker_restarts") if isinstance(record.get("worker_restarts"), dict) \
         else {}
+    loops = record.get("worker_loops") if isinstance(record.get("worker_loops"), dict) else {}
+    commands = record.get("worker_commands") if isinstance(record.get("worker_commands"), dict) \
+        else {}
+
+    def remember(short: str, task: str) -> None:
+        handled = commands.get(short)
+        handled = list(handled) if isinstance(handled, list) else []
+        if task not in handled:
+            handled.append(task)
+        commands[short] = handled
+
+    for short, value in quiet.items():
+        if value.startswith(f"working/{LOW_MEMORY}/"):
+            remember(short, value.rsplit("/", 1)[-1])
     for worker in shown:
-        if worker["class"] == CRASHED:
+        if worker.get("command_task"):
+            remember(worker["short"], worker["command_task"])
+        if worker["class"] == RESTART_LOOP:
+            loops[worker["short"]] = worker["loop_count"]
+        if worker["class"] in (CRASHED, RESTART_LOOP):
             at = worker.get("restart_at")
             restarts[worker["short"]] = at if isinstance(at, (int, float)) else None
         if worker["class"] == DELIVERED:
@@ -647,4 +743,7 @@ def save_told(record: dict, known, quiet: dict[str, str], shown: list[dict]) -> 
     record["worker_finishes"] = {short: value for short, value in counts.items()
                                  if short in known}
     record["worker_restarts"] = {short: value for short, value in restarts.items()
+                                 if short in known}
+    record["worker_loops"] = {short: value for short, value in loops.items() if short in known}
+    record["worker_commands"] = {short: value for short, value in commands.items()
                                  if short in known}

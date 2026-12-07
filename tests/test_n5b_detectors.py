@@ -418,7 +418,7 @@ def test_claim_contradiction_stat_failure_is_info_and_says_it_could_not_check(
 def test_missing_artifact_absent_path_is_info_with_the_d2_title(tmp_path, monkeypatch, where):
     target = (
         str(tmp_path / "out" / "result.md") if where == "tmp"
-        else "/nonexistent-n5b-root/result.md"
+        else "/var/nonexistent-n5b-root/result.md"  # a root every host has (4.14.2)
     )
     spec = Spec("v2:x", 1, prompt=f"Write the summary to {target} when you finish.")
     run = _load(tmp_path, monkeypatch, "b30", [spec])

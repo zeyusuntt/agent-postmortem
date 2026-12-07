@@ -187,3 +187,184 @@ def test_round_three_missed_warnings(monkeypatch, capsys, command):
 )
 def test_round_three_false_warnings(monkeypatch, capsys, command):
     assert _pre(monkeypatch, capsys, command) == ""
+
+
+
+
+@pytest.mark.parametrize("command,supplied", [
+    pytest.param("printf ready </dev/null; codex exec review", False, id="unrelated-redirect"),
+    pytest.param("codex exec first </dev/null; codex exec second", False, id="mixed-first-fed"),
+    pytest.param("codex exec first; codex exec second </dev/null", False, id="mixed-last-fed"),
+    pytest.param("printf x | codex exec first; codex exec second", False, id="mixed-pipe"),
+    pytest.param("codex exec first </dev/null; codex exec second <prompt", True, id="all-fed"),
+    pytest.param("{ printf ready; codex exec review; } </dev/null", True, id="brace-redirect"),
+    pytest.param("(printf ready; codex exec review) </dev/null", True, id="subshell-redirect"),
+    pytest.param("printf x | (codex exec review)", True, id="subshell-pipe"),
+    pytest.param("printf x | { codex exec review; }", True, id="brace-pipe"),
+    pytest.param("{ codex exec first; } </dev/null; codex exec second", False,
+                 id="group-does-not-feed-next-command"),
+    pytest.param("{ codex exec first; codex exec second <prompt; }", False,
+                 id="group-local-redirect"),
+    pytest.param("{ (codex exec review); } </dev/null", True, id="nested-groups"),
+    pytest.param("codex exec 'literal () { }' $(cat </dev/null)", False,
+                 id="quoted-groups-and-substitution"),
+    pytest.param("exec </dev/null; codex exec review", True, id="commandless-exec"),
+    pytest.param("false && exec </dev/null; codex exec review", False, id="conditional-exec"),
+    pytest.param("printf x | exec </dev/null; codex exec review", False, id="piped-exec"),
+    pytest.param("exec </dev/null & codex exec review", False, id="background-exec"),
+    pytest.param("if true; then codex exec review; fi </dev/null", True, id="if-redirect"),
+    pytest.param("if true; then { codex exec review; } </dev/null; fi", True,
+                 id="brace-after-then"),
+    pytest.param("if true; then (codex exec review) </dev/null; fi", True,
+                 id="subshell-after-then"),
+    pytest.param("if true; then printf ready </dev/null; codex exec review; fi", False,
+                 id="if-unrelated-redirect"),
+])
+def test_supplied_stdin_belongs_to_every_codex_invocation(command, supplied):
+    from agent_postmortem.pre_bash import stdin_supplied
+
+    assert stdin_supplied(command) is supplied
+
+
+
+
+@pytest.mark.parametrize("heredoc", [
+    "<<}\nprompt\n}\n",
+    "<< }\nprompt\n}\n",
+    "<<'('\nprompt\n(\n",
+    "<<')'\nprompt\n)\n",
+    "<<-}\n\tprompt\n\t}\n",
+    "<<EOF\n'\nEOF\n",
+    "<<} <<'('\nfirst\n}\nsecond\n(\n",
+])
+@pytest.mark.parametrize("supplied", [False, True])
+def test_heredoc_punctuation_preserves_following_codex_invocations(heredoc, supplied):
+    from agent_postmortem.pre_bash import stdin_supplied
+
+    second = "(codex exec second) </dev/null" if supplied else "codex exec second >run.err"
+    assert stdin_supplied(f"codex exec first {heredoc}{second}") is supplied
+
+
+
+def _bracketed(pattern: str) -> str:
+    """The suggestion the warning gives: the first letter in brackets ('.*[s]tand_in...')."""
+    index = next(i for i, char in enumerate(pattern) if char.isascii() and char.isalnum())
+    return (pattern[:index] + "[" + pattern[index] + "]" + pattern[index + 1:])[:62]
+
+
+@pytest.mark.parametrize("condition,pattern", [
+    ("pgrep -f 'stand_in_controls.py'", "stand_in_controls.py"),
+    ('pgrep -fl "stand_in_controls.py"', "stand_in_controls.py"),
+    ("pgrep -f -x '.*stand_in_controls.py.*'", ".*stand_in_controls.py.*"),
+    ("pgrep -lf stand_in_controls.py", "stand_in_controls.py"),
+    ("pgrep -fi 'STAND_IN_CONTROLS.PY'", "STAND_IN_CONTROLS.PY"),
+    ("pgrep -f -u somebody 'stand_in_controls.py'", "stand_in_controls.py"),
+    ("pgrep --full -- 'stand_in_controls.py'", "stand_in_controls.py"),
+    ("pgrep -f -- 'stand_in_'controls.py", "stand_in_controls.py"),
+    (r"pgrep -f 'stand_in_\$controls.py'", r"stand_in_\$controls.py"),
+    ("pgrep -f '" + "a" * 80 + "'", "a" * 80),
+])
+@pytest.mark.parametrize("loop,background", [("while", True), ("until", False)])
+def test_self_matching_pgrep_loop_warns_without_blocking(monkeypatch, capsys, condition,
+                                                        pattern, loop, background):
+    # Regex matching uses the full original command, before shell quote removal.
+    suffix = " # stand_in_controls.py" if "'stand_in_'" in condition else ""
+    if pattern == r"stand_in_\$controls.py":
+        suffix = " # stand_in_$controls.py"
+    if "-fi" in condition:
+        suffix = " # stand_in_controls.py"
+    command = f"{loop} {condition} >/dev/null; do sleep 2; done{suffix}"
+    text = _pre(monkeypatch, capsys, command, background=background)
+    consequence = (" and the loop never ends" if loop == "while" else
+                   " at once and the loop ends before what it waits for")
+    assert text == (
+        f"This loop waits {loop} pgrep -f finds {pattern[:60]}, but the pattern is in this "
+        f"command's own text, so pgrep finds this shell{consequence}. "
+        f"Match it so it cannot find itself, for example pgrep -f '{_bracketed(pattern)}', "
+        "or wait on a pid."
+    )
+    for safe in [
+        "while pgrep -f '[s]tand_in_controls.py'; do sleep 2; done",
+        "while pgrep -f '^worker$'; do sleep 2; done",
+        "while pgrep -fx stand_in_controls.py; do sleep 2; done",
+        "while pgrep stand_in_controls.py; do sleep 2; done",
+        "pgrep -f stand_in_controls.py; sleep 2",
+        "while true; do pgrep -f stand_in_controls.py; done",
+        "while pgrep -f '$PATTERN'; do sleep 2; done",
+        'while pgrep -f "$PATTERN"; do sleep 2; done',
+        'while pgrep -f "$(printf stand_in_controls.py)"; do sleep 2; done',
+        'while pgrep -f "`printf stand_in_controls.py`"; do sleep 2; done',
+        "while pgrep -f '['; do sleep 2; done",
+        "echo 'while pgrep -f stand_in_controls.py; do sleep 2; done'",
+        "echo while pgrep -f stand_in_controls.py; do sleep 2; done",
+        "'while' pgrep -f stand_in_controls.py; do sleep 2; done",
+    ]:
+        assert _pre(monkeypatch, capsys, safe, background=background) == "", safe
+    assert _pre(monkeypatch, capsys, "codex exec review", background=True).startswith("STDIN")
+
+
+def test_literal_substitution_marker_patterns_warn_but_substitutions_do_not(monkeypatch, capsys):
+    for literal in ["'SUBSTITUTION'", '"prefix_SUBSTITUTION_suffix"']:
+        command = f"while pgrep -f {literal}; do sleep 2; done"
+        assert "This loop waits while pgrep -f finds" in _pre(monkeypatch, capsys, command)
+    for expression in ['"$(printf SUBSTITUTION)"', '"`printf SUBSTITUTION`"',
+                       'prefix_$(printf SUBSTITUTION)_suffix']:
+        assert _pre(monkeypatch, capsys,
+                    f"while pgrep -f {expression}; do sleep 2; done # SUBSTITUTION") == ""
+
+
+def test_unquoted_brace_expansions_are_not_literal_pgrep_patterns(monkeypatch, capsys):
+    for pattern in ["stand_in_{controls,analysis}.py", "stand_in_{1..3}.py"]:
+        assert _pre(monkeypatch, capsys,
+                    f"while pgrep -f {pattern}; do sleep 2; done") == ""
+    for literal in ["'stand_in_{controls,analysis}.py'", '"stand_in_{controls,analysis}.py"',
+                    r"stand_in_\{controls,analysis\}.py"]:
+        # Escaping changes the command text, so provide a literal match in the comment too.
+        assert "This loop waits while pgrep -f finds" in _pre(
+            monkeypatch, capsys,
+            f"while pgrep -f {literal}; do sleep 2; done # stand_in_{{controls,analysis}}.py")
+
+
+def test_the_suggestion_is_built_from_the_pattern_itself(monkeypatch, capsys):
+    text = _pre(monkeypatch, capsys,
+                "while pgrep -f 'nightly-build.py' >/dev/null; do sleep 5; done", background=True)
+    assert "for example pgrep -f '[n]ightly-build.py'" in text
+    assert "stand_in" not in text
+
+
+@pytest.mark.parametrize("outer,inner", [("while", "until"), ("until", "while")])
+def test_nested_pgrep_warning_uses_the_loop_with_the_matching_condition(
+        monkeypatch, capsys, outer, inner):
+    command = f"{outer} true; do {inner} pgrep -f worker.py; do sleep 2; done; done"
+    text = _pre(monkeypatch, capsys, command)
+    assert text.startswith(f"This loop waits {inner} pgrep -f finds worker.py,")
+    from agent_postmortem.pre_bash import self_matching_pgrep
+
+    assert self_matching_pgrep(command) == "worker.py"
+
+
+@pytest.mark.parametrize("loop,ends", [("until", "and the loop never ends"),
+                                        ("while", "at once and the loop ends before what it waits for")])
+def test_a_negated_self_matching_pgrep_is_told_the_other_way(monkeypatch, capsys, loop, ends):
+    # pgrep always finds the shell, so `! pgrep` is always false: `until !` never ends and
+    # `while !` ends at once (review of 8c54a8e).
+    command = f"{loop} ! pgrep -f sleepy >/dev/null; do sleep 1; done # sleepy"
+    text = _pre(monkeypatch, capsys, command)
+    assert text.startswith(f"This loop waits {loop} pgrep -f does not find sleepy, ")
+    assert f"so pgrep finds this shell {ends}." in text
+
+
+@pytest.mark.parametrize("loop,condition_negated", [
+    ("while", False), ("while", True), ("until", False), ("until", True),
+])
+def test_negating_a_whole_loop_does_not_negate_its_pgrep_condition(
+        monkeypatch, capsys, loop, condition_negated):
+    condition = "! " if condition_negated else ""
+    text = _pre(monkeypatch, capsys,
+                f"! {loop} {condition}pgrep -f stand_in_controls.py; do sleep 2; done")
+    finds = "does not find" if condition_negated else "finds"
+    assert f"This loop waits {loop} pgrep -f {finds}" in text
+    if (loop == "while") != condition_negated:
+        assert "the loop never ends" in text
+    else:
+        assert "the loop ends before what it waits for" in text

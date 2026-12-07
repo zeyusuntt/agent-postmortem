@@ -150,7 +150,7 @@ def test_an_old_ending_newly_readable_is_not_told_as_new(tmp_path, rule, told):
     main = _session(tmp_path, _notice(_envelope(AGENT, "completed", FINISHED),
                                       T0 + timedelta(minutes=31)))
     sub = main.parent / FAKE_UUID / "subagents" / f"agent-{AGENT}.jsonl"
-    write_jsonl(sub, [user(AGENT, T0, "write /__postmortem_absent__/report.md"),
+    write_jsonl(sub, [user(AGENT, T0, f"write {tmp_path / 'report.md'}"),
                       assistant_text(AGENT, T0 + timedelta(minutes=30), "done")])
     hours_ago = time.time() - 7200
     os.utime(sub, (hours_ago, hours_ago))

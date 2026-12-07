@@ -22,9 +22,9 @@ post_tool_check) only when:
   attach `), or a worker's job file says something new: its file is parsed only when its size or
   mtime moved, at most 8 per call, and the gate opens only if its state, class or `needs` did.
 
-Gate state is one small private file per session in `$STATE_DIR/hook-gate/`, read and written
-only through state.py's verified private-file calls (4.14.9 item 4), and pruned after 7 days
-when a new session's file is written. Any error is silent: the hook never fails a turn.
+Gate state and its recovery marker are private files per session in `$STATE_DIR/hook-gate/`,
+read and written only through state.py's verified private-file calls (4.14.9 item 4), and pruned
+after 7 days when a new session's file is written. Any error is silent: the hook never fails a turn.
 """
 
 from __future__ import annotations
@@ -168,6 +168,7 @@ def _worker_changes(main_path: str, gate: dict | None) -> tuple[bool, dict | Non
     changed = not isinstance(sessions, dict)
     sessions = sessions if isinstance(sessions, dict) else {}
     parsed = 0
+    saved: dict | None = None
     fresh: dict = {}
     rows = [(short, known) for short, known in table.items()
             if isinstance(known, list) and len(known) == 3]
@@ -199,7 +200,30 @@ def _worker_changes(main_path: str, gate: dict | None) -> tuple[bool, dict | Non
             fresh[short] = [*signature, known[2]]
         elif workers.identity(data) == known[2] \
                 and data.get("sessionId") == sessions.get(short):
-            fresh[short] = [*signature, known[2]]
+            # A reaper notice can wake an idle worker and leave it done again between calls.
+            # The job changed even though its identity did not: let the full check tell it.
+            key = gate.get("worker_record_key")
+            launches = gate.get("worker_launches", {})
+            if not isinstance(key, str) or not isinstance(launches, dict):
+                changed = True  # upgrade: recover launch boundaries and the delivery record key
+                fresh[short] = known
+                continue
+            if saved is None:
+                saved = state.read_cache(state.live_store_path())
+            records = saved.get("sessions", {})
+            record = records.get(key, {}) if isinstance(records, dict) else {}
+            commands = record.get("worker_commands", {}) if isinstance(record, dict) else {}
+            handled = commands.get(short, []) if isinstance(commands, dict) else []
+            handled = handled if isinstance(handled, list) else []
+            launch = launches.get(short)
+            launch = launch if isinstance(launch, (int, float)) else 0
+            if workers.reaped_notice_since(
+                    os.path.dirname(os.path.dirname(main_path)), data, launch, handled,
+                    now=time.time()):
+                changed = True
+                fresh[short] = known
+            else:
+                fresh[short] = [*signature, known[2]]
         else:
             changed = True
             fresh[short] = known
@@ -210,6 +234,28 @@ def _position(info: os.stat_result, offset: int) -> dict:
     """The gate's main position: the end of the last complete line, and whether a line after it
     was still being written."""
     return {"inode": info.st_ino, "offset": offset, "partial": offset < info.st_size}
+
+
+def _launcher_recovery_path(main_path: str) -> Path:
+    identity = os.path.realpath(main_path).encode("utf-8", "surrogateescape")
+    digest = sha256(b"launcher-recovery\0" + identity)
+    return state.state_dir() / "hook-gate" / f"{digest.hexdigest()[:32]}.json"
+
+
+def _launcher_recovery(main_path: str) -> dict | None:
+    marker = _read_gate(_launcher_recovery_path(main_path))
+    if marker and isinstance(marker.get("revision"), str) \
+            and isinstance(marker.get("session_id"), str):
+        return marker
+    return None
+
+
+def _publish_launcher_recovery(main_path: str, session_id: str) -> dict:
+    marker = {"session_id": session_id, "revision": os.urandom(16).hex()}
+    # Called under the shared delivery lock, before clearing its told mark. A
+    # failed marker write must abort that reset, rather than silently losing it.
+    state.write_private_bytes(_launcher_recovery_path(main_path), json.dumps(marker).encode())
+    return marker
 
 
 def run(command: str) -> int:
@@ -225,9 +271,28 @@ def run(command: str) -> int:
         subagents = os.path.join(main_path[: -len(".jsonl")], "subagents")
         gate_path = _gate_path(main_path)
         gate = _read_gate(gate_path)
+        from . import launcher, stalls
+
+        inventory = stalls.session_inventory(stalls.default_sessions_root(Path(main_path)))
+        known_launcher = gate.get("launcher") if gate else None
+        launcher_state = dict(known_launcher) if isinstance(known_launcher, dict) else {}
+        own = inventory.records.get(Path(main_path).stem, {})
+        # A recovery marker can outlive the main gate. Capture it on that first
+        # background call too, so the next stable call has no false mismatch.
+        recovery = (_launcher_recovery(main_path)
+                    if launcher_state or own.get("kind") == "bg" else None)
+        recovery_changed = recovery != (gate.get("launcher_recovery") if gate else None)
+        supervisor = launcher.prepare(main_path, time.time(), inventory=inventory,
+                                      gate_state=launcher_state, recovery_changed=recovery_changed)
+        supervisor_due = supervisor is not None and supervisor.due
         launched = bool(workers.payload_launches(payload))
-        if not os.path.isdir(subagents) and gate is None and not launched \
+        if not os.path.isdir(subagents) and gate is None and not launched and not supervisor_due \
                 and not _tail_names_a_launch(main_path):
+            if launcher_state:
+                _marked, position = _main_delta(main_path, None)
+                _write_gate(gate_path, {"v": _GATE_VERSION, "sig": "", "main": position,
+                                        "pending": False, "launcher": launcher_state,
+                                        "launcher_recovery": recovery}, new=True)
             return 0  # no subagent, background command or worker: nothing to check or write
         signature = _signature(subagents) if os.path.isdir(subagents) else ""
         marked, position = _main_delta(main_path, gate)
@@ -236,9 +301,12 @@ def run(command: str) -> int:
             or bool(gate and gate.get("alert"))
         worker_changed, table = _worker_changes(main_path, gate)
         if gate is not None and gate.get("v") == _GATE_VERSION and not marked and not due \
-                and not launched and not worker_changed and not gate.get("pending") \
+                and not launched and not worker_changed and not supervisor_due \
+                and not gate.get("pending") \
                 and gate.get("sig") == signature:
             moved = {**({"main": position} if position and position != gate.get("main") else {}),
+                     **({"launcher": launcher_state} if launcher_state != known_launcher else {}),
+                     **({"launcher_recovery": recovery} if recovery_changed else {}),
                      **({"workers": table} if table is not None and table != gate.get("workers")
                         else {})}
             if moved:
@@ -249,9 +317,16 @@ def run(command: str) -> int:
             _write_gate(gate_path, {**gate, "workers": table})
         from . import hooks_cli  # the full check; heavy, so only past the gate
 
-        deliver, pending = hooks_cli.post_tool_check(main_path, payload)
+        deliver, pending = hooks_cli._post_tool_check_with_inventory(
+            main_path, payload, inventory, supervisor)
         written = {"v": _GATE_VERSION, "sig": signature, "main": position,
                    "pending": bool(pending)}
+        if launcher_state:
+            # Written before delivery: a killed or failed claim must stay retryable.
+            written["launcher"] = launcher_state
+            # Keep the revision read before prepare. A concurrent recovery stays
+            # visible in its separate marker even if this whole gate write is stale.
+            written["launcher_recovery"] = recovery
         recheck_at = getattr(deliver, "recheck_at", None)
         if isinstance(recheck_at, (int, float)):
             written["recheck_at"] = recheck_at
@@ -261,6 +336,12 @@ def run(command: str) -> int:
         sessions = getattr(deliver, "worker_sessions", None)
         if isinstance(sessions, dict):
             written["worker_sessions"] = sessions
+        launches = getattr(deliver, "worker_launches", None)
+        if isinstance(launches, dict):
+            written["worker_launches"] = launches
+        key = getattr(deliver, "worker_record_key", None)
+        if isinstance(key, str):
+            written["worker_record_key"] = key
         turn = getattr(deliver, "stall_turn", None)
         if isinstance(turn, int) and turn:
             written["stall_turn"] = turn

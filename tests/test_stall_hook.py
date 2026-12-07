@@ -20,7 +20,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from live_helpers import FAKE_UUID, tool_result, tool_use, user, write_jsonl
+from live_helpers import FAKE_UUID, notification, tool_result, tool_use, user, write_jsonl
 from test_live_session import SLUG
 
 from agent_postmortem import commands, hook_gate, hooks_cli, state
@@ -79,6 +79,19 @@ def _hook(monkeypatch, capsys, worker: Worker) -> str:
     assert hooks_cli.dispatch("post-tool") == 0
     out = capsys.readouterr().out.strip()
     return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+
+def test_bare_script_on_path_does_not_read_a_quiet_cwd_collision(tmp_path, monkeypatch, capsys):
+    w = Worker(tmp_path, launched_ago=1900, command="work.sh arg")
+    w.file("work.sh", "#!/bin/sh\n# postmortem: silent-wait\n", 1900)
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    actual = binaries / "work.sh"
+    actual.write_text("#!/bin/sh\nrun-work\n")
+    actual.chmod(0o700)
+    monkeypatch.setenv("PATH", str(binaries))
+    text = _hook(monkeypatch, capsys, w)
+    assert f"COMMAND {TASK}" in text and "has written nothing" in text, text
 
 
 def test_the_field_command_waiting_on_stdin_is_told_at_the_next_call(tmp_path, monkeypatch,
@@ -403,3 +416,206 @@ def test_a_timer_kept_awake_is_a_timer(command, timer):
 
 def test_a_final_semicolon_does_not_hide_a_sleep():
     assert commands.leading_sleep_seconds("sleep 900; run-it;") == 900
+
+
+SLEEP_LOOP = 'END=9999999999\nwhile [ $(date +%s) -lt $END ]; do sleep 30; done\nrun-work\n'
+WAIT_WORDS = ("but it is built to wait (a loop that sleeps), so that may be fine. If what it "
+              "waits for should have happened by now, look at it before stopping it")
+
+
+def test_zsh_script_marker_suppresses_the_wait_warning(tmp_path, monkeypatch, capsys):
+    w = Worker(tmp_path, 1900, "zsh -f work.sh")
+    w.file("work.sh", "#!/bin/zsh\n# postmortem: silent-wait\n" + SLEEP_LOOP, 1900)
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+def test_zsh_script_sleep_loop_gets_wait_words_once(tmp_path, monkeypatch, capsys):
+    w = Worker(tmp_path, 1900, "zsh -f work.sh")
+    w.file("work.sh", "#!/bin/zsh\n" + SLEEP_LOOP, 1900)
+    text = _hook(monkeypatch, capsys, w)
+    assert WAIT_WORDS in text, text
+    assert f"TaskStop {TASK}" in text and len(text) <= 400
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+def test_extensionless_shebang_script_uses_first_program_not_script_argument(tmp_path, monkeypatch,
+                                                                          capsys):
+    w = Worker(tmp_path, 1900, f"{tmp_path}/work/bin/heavy tools/job_a.sh > log 2>&1")
+    (w.cwd / "bin").mkdir()
+    (w.cwd / "tools").mkdir()
+    w.file("bin/heavy", "#!/usr/bin/env bash\nwhile slots-full; do sleep 5; done\nrun-work\n", 1900)
+    w.file("tools/job_a.sh", "# postmortem: silent-wait\n", 1900)
+    w.file("log", "", 1900)
+    text = _hook(monkeypatch, capsys, w)
+    assert WAIT_WORDS in text, text
+
+
+@pytest.mark.parametrize("command", ["caffeinate", "caffeinate -dims", "caffeinate -i -t 7200"])
+def test_bare_caffeinate_gets_wait_words_once(tmp_path, monkeypatch, capsys, command):
+    w = Worker(tmp_path, 1900, command)
+    text = _hook(monkeypatch, capsys, w)
+    assert "but it is built to wait (caffeinate), so that may be fine" in text, text
+    assert f"TaskStop {TASK}" in text and len(text) <= 400
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+@pytest.mark.parametrize("command", ["while ready; do sleep 5; done",
+                                       "until ready; do\n/bin/sleep 5\ndone",
+                                       "while ready; do sleep 5; done | tail -5"])
+def test_command_line_sleep_loop_gets_wait_words(tmp_path, monkeypatch, capsys, command):
+    # Loops make call redirects unwatchable today. Check the parsed wait fact and render it
+    # against a watchable task file so this doesn't change that existing policy.
+    from agent_postmortem import live, stalls
+    facts = live.MainFacts()
+    facts._bash_call("toolu_sh1", {"command": command}, str(tmp_path), time.time() - 1900)
+    call = facts.pending_bash["toolu_sh1"]
+    assert call.get("waits") == "a loop that sleeps"
+    output = tmp_path / "output"
+    output.touch()
+    Worker.set_time(output, 1900)
+    shell = {**call, "outputs": [str(output)]}
+    result = stalls.command_state(TASK, shell, time.time())
+    assert WAIT_WORDS in hooks_cli._command_line(result)
+
+
+@pytest.mark.parametrize("body", ['echo "while x; do sleep 5; done"\n',
+                                    "# while x; do sleep 5; done\nrun-work\n",
+                                    "while sleep 5; do run-work; done\n",
+                                    "sleep 5\nrun-work\n",
+                                    "cat <<'END'\nwhile x; do sleep 5; done\nEND\n"])
+def test_sleep_loop_mentions_do_not_change_plain_script_words(tmp_path, monkeypatch, capsys, body):
+    w = Worker(tmp_path, 1900, "./work.sh")
+    w.file("work.sh", "#!/bin/bash\n" + body, 1900)
+    text = _hook(monkeypatch, capsys, w)
+    assert "may be waiting on purpose" in text, text
+    assert "built to wait" not in text
+
+
+def test_caffeinate_wrapped_timer_stays_quiet(tmp_path, monkeypatch, capsys):
+    w = Worker(tmp_path, 1900, "caffeinate -i sleep 10")
+    assert commands.is_timer("caffeinate -i sleep 10")
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+def test_wait_words_do_not_override_stdin(tmp_path, monkeypatch, capsys):
+    w = Worker(tmp_path, 1900, "./work.sh")
+    w.file("work.sh", "#!/bin/bash\n" + SLEEP_LOOP, 1900)
+    w.file("unused", "", 1900)
+    w.task_output.write_text(STDIN_LINE, encoding="utf-8")
+    w.set_time(w.task_output, 1900)
+    assert "waits on stdin" in _hook(monkeypatch, capsys, w)
+
+
+@pytest.mark.parametrize("command", ["caffeinate -i -t7200", "caffeinate -w123",
+                                       "caffeinate -dimst7200", "caffeinate -it 7200 -w123"])
+def test_bare_caffeinate_attached_and_bundled_values_get_wait_words_once(tmp_path, monkeypatch,
+                                                                        capsys, command):
+    w = Worker(tmp_path, 1900, command)
+    text = _hook(monkeypatch, capsys, w)
+    assert "built to wait (caffeinate), so that may be fine" in text, text
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+@pytest.mark.parametrize("command", ["caffeinate -i -t7200 sleep 10", "caffeinate -w123 run-work",
+                                       "caffeinate -it 7200 run-work", "caffeinate -t",
+                                       "caffeinate -tfoo", "caffeinate -w$PID"])
+def test_caffeinate_option_values_do_not_hide_a_wrapped_command(command):
+    assert commands.designed_wait(command) is None
+
+
+def test_redirected_perl_codex_field_command_has_no_stdin_or_silent_notice(tmp_path,
+                                                                         monkeypatch, capsys):
+    from test_stalls import SAFE_FIELD
+    w = Worker(tmp_path, launched_ago=180, command=SAFE_FIELD)
+    w.file("run.err", STDIN_LINE, 178)
+    w.file("run.jsonl", '{"progress": 1}\n', 150)
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+@pytest.mark.parametrize("case", ["unknown", "missing", "nonregular", "unreadable"])
+def test_hook_never_calls_uninspectable_outputs_a_stdin_wait(tmp_path, monkeypatch, capsys, case):
+    from agent_postmortem import stalls
+    command = "codex exec x > review.md 2> review.log"
+    if case == "unknown":
+        command += " 1> /dev/null"
+    w = Worker(tmp_path, launched_ago=180, command=command)
+    w.file("review.log", STDIN_LINE, 178)
+    if case == "nonregular":
+        (w.cwd / "review.md").mkdir()
+    elif case in ("unknown", "unreadable"):
+        output = w.file("review.md", "progress\n", 180)
+        if case == "unreadable":
+            real_tail = stalls._last_line
+            monkeypatch.setattr(stalls, "_last_line", lambda path, size:
+                                stalls._UNREADABLE if path == str(output)
+                                else real_tail(path, size))
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["known-command", "before-launch-result"])
+@pytest.mark.parametrize("carrier", ["user", "queue-operation", "attachment"])
+def test_command_memory_reason_survives_cache_without_keeping_summary(early, carrier):
+    from agent_postmortem import live
+
+    at = _ago(90)
+    summary = ('Background command "private synthetic command" was stopped because the system '
+               'is running low on memory. private synthetic output')
+    notice = notification(at, TASK, "toolu_sh1", "killed", summary)
+    text = notice["message"]["content"]
+    if carrier == "queue-operation":
+        notice = {"type": carrier, "operation": "enqueue", "content": text,
+                  "timestamp": notice["timestamp"]}
+    elif carrier == "attachment":
+        notice = {"type": carrier, "attachment": {"type": "queued_command",
+                  "commandMode": "task-notification", "prompt": text},
+                  "timestamp": notice["timestamp"]}
+    launch = tool_result(None, _ago(180), "toolu_sh1", "backgrounded",
+                         toolUseResult={"backgroundTaskId": TASK})
+    facts = live.MainFacts()
+    facts.update([notice] if early else [launch, notice])
+    cached = json.loads(json.dumps(facts.to_dict()))
+    assert "private synthetic" not in json.dumps(cached)
+    facts = live.MainFacts.from_dict(cached)
+    if early:
+        facts.update([launch])
+    shell = facts.shells[TASK]
+    assert shell["end"] == "killed"
+    assert shell.get("low_memory") is True
+    assert shell.get("end_ts") == pytest.approx(at.timestamp(), abs=1)
+
+
+def test_a_sessions_own_reaped_command_adds_no_end_notice(tmp_path, monkeypatch, capsys):
+    w = Worker(tmp_path, launched_ago=1900)
+    notice = notification(_ago(90), TASK, "toolu_sh1", "killed",
+                          "Background command was stopped because the system is running low on memory")
+    write_jsonl(w.main, [notice], mode="a")
+    assert _hook(monkeypatch, capsys, w) == ""
+    assert _hook(monkeypatch, capsys, w) == ""
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["known-command", "before-launch-result"])
+def test_a_delayed_command_notice_copy_preserves_the_original_end_time(early):
+    from agent_postmortem import live
+
+    ended, copied = _ago(1800), _ago(10)
+    summary = "Background command was stopped because the system is running low on memory"
+    copy = notification(copied, TASK, "toolu_sh1", "killed", summary)
+    queued = {"type": "queue-operation", "operation": "enqueue",
+              "timestamp": notification(ended, TASK, "toolu_sh1", "killed", summary)["timestamp"],
+              "content": copy["message"]["content"]}
+    launch = tool_result(None, _ago(3600), "toolu_sh1", "backgrounded",
+                         toolUseResult={"backgroundTaskId": TASK})
+    facts = live.MainFacts()
+    facts.update([queued] if early else [launch, queued])
+    facts = live.MainFacts.from_dict(json.loads(json.dumps(facts.to_dict())))
+    facts.update([copy])
+    if early:
+        facts = live.MainFacts.from_dict(json.loads(json.dumps(facts.to_dict())))
+        facts.update([launch])
+    assert facts.shells[TASK]["end_ts"] == pytest.approx(ended.timestamp(), abs=1)
+    # A genuinely different end still replaces the fixed facts and timestamp.
+    revised = notification(copied, TASK, "toolu_sh1", "failed", "A different native end")
+    facts.update([revised])
+    assert facts.shells[TASK]["end"] == "failed"
+    assert facts.shells[TASK]["low_memory"] is False
+    assert facts.shells[TASK]["end_ts"] == pytest.approx(copied.timestamp(), abs=1)

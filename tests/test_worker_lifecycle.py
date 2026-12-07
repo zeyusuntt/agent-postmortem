@@ -13,15 +13,19 @@ told; nor is a stop or a removal after the worker delivered. Synthetic data only
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
+import time
+from datetime import datetime, timezone
 
 import pytest
-from live_helpers import tool_result, tool_use, user
+from live_helpers import notification, tool_result, tool_use, user, write_jsonl
 from test_stop_watch import Life, _manager
 from test_worker_notice import SHORT, Manager, _ago, _hook
 
-from agent_postmortem import workers
+from agent_postmortem import hook_gate, hooks_cli, workers
+from agent_postmortem import state as ap_state
 
 STOPPED_BY_OTHERS = "this session ran"
 
@@ -164,17 +168,20 @@ RESTART_TEXT = ("Continue from where you left off. Note: this session was automa
                 "the restart.")
 
 
-def _worker_transcript(m: Manager, restarted_ago: float | None) -> None:
+def _worker_transcript(m: Manager, restarted_ago: float | list[float] | None,
+                       short: str = SHORT) -> None:
     """The worker's own transcript, where Claude Code writes its restart note as a meta entry."""
     from live_helpers import write_jsonl
     from test_live_session import SLUG
 
     entries = [user(None, _ago(300), "the task")]
-    if restarted_ago is not None:
-        note = user(None, _ago(restarted_ago), RESTART_TEXT)
-        note["isMeta"] = True
-        entries.append(note)
-    write_jsonl(m.main.parent.parent / SLUG / f"{SHORT}-0000-4000-8000-000000000000.jsonl",
+    ages = restarted_ago if isinstance(restarted_ago, list) else [restarted_ago]
+    for age in ages:
+        if age is not None:
+            note = user(None, datetime.fromtimestamp(time.time() - age, timezone.utc), RESTART_TEXT)
+            note["isMeta"] = True
+            entries.append(note)
+    write_jsonl(m.main.parent.parent / SLUG / f"{short}-0000-4000-8000-000000000000.jsonl",
                 entries)
 
 
@@ -491,3 +498,1027 @@ def test_the_launching_calls_own_payload_stop_is_not_the_new_workers(
     m.job(state="stopped", tempo="idle", mtime_ago=1)
     from test_worker_notice import _stdout
     assert STOPPED_BY_OTHERS in _hook(monkeypatch, capsys, m, m.payload(command, _stdout(SHORT)))
+
+
+# --- repeated native restarts ---------------------------------------------------------------
+
+
+def _loop_line(count: int, span: str, short: str = SHORT, name: str = "night-run") -> str:
+    return (f"WORKER {name} ({short}) restarted {count} times in {span}: something keeps ending "
+            "its process, and each restart may run its last step again. Find what kills it before "
+            f"it repeats more work: claude logs {short}")
+
+
+def test_native_kill_restart_sequence_warns_at_three_then_six_notes(
+        tmp_path, monkeypatch, capsys):
+    """2.1.318: crash lasts 10 s, then restart note, then working under a new pid."""
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    m = Manager(tmp_path)
+    m.launched(job={"state": "working", "tempo": "active", "pid": 100})
+    assert _hook(monkeypatch, capsys, m) == ""
+    notes = []
+    for kill in range(1, 7):
+        clock[0] += 20
+        m.job(state="crashed", tempo="idle", mtime_ago=0, pid=100 + kill - 1)
+        text = _hook(monkeypatch, capsys, m)
+        # The third pre-note crash still has only two notes: existing crash behavior applies.
+        assert ("exited unexpectedly" in text) if kill <= 3 else text == "", (kill, text)
+        clock[0] += 9
+        m.job(state="resuming", tempo="active", mtime_ago=0, pid=100 + kill)
+        assert _hook(monkeypatch, capsys, m) == ""
+        clock[0] += 1
+        notes.append(clock[0])
+        _worker_transcript(m, [clock[0] - at for at in notes])
+        m.job(state="running", tempo="idle", mtime_ago=0, pid=100 + kill)
+        text = _hook(monkeypatch, capsys, m)
+        expected = _loop_line(kill, "60s" if kill == 3 else "2m") if kill in (3, 6) else ""
+        assert text == expected, (kill, text)
+        m.job(state="working", tempo="active", mtime_ago=0, pid=100 + kill)
+        assert _hook(monkeypatch, capsys, m) == ""
+    from agent_postmortem import live, state
+    record = state.read_cache(state.live_store_path())["sessions"][live.session_key(m.main)]
+    assert record["worker_loops"][SHORT] == 6
+
+
+def test_two_crashes_twenty_minutes_apart_keep_the_existing_crash_lines(
+        tmp_path, monkeypatch, capsys):
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    m = Manager(tmp_path)
+    m.launched()
+    assert _hook(monkeypatch, capsys, m) == ""
+    for advance in (0, 1200):
+        clock[0] += advance
+        m.job(state="crashed", tempo="idle", mtime_ago=0)
+        assert "exited unexpectedly" in _hook(monkeypatch, capsys, m)
+        _worker_transcript(m, [advance, 0] if advance else [0])
+        m.job(state="running", tempo="active", mtime_ago=0)
+        assert _hook(monkeypatch, capsys, m) == ""
+        m.job(state="working", tempo="active", mtime_ago=0)
+        assert _hook(monkeypatch, capsys, m) == ""
+
+
+@pytest.mark.parametrize("first_working", [False, True], ids=["running", "first-working"])
+def test_loop_line_waits_for_budget_before_its_count_is_told(
+        tmp_path, monkeypatch, capsys, first_working):
+    from agent_postmortem import hooks_cli, live, state
+    m = Manager(tmp_path)
+    m.launched()
+    assert _hook(monkeypatch, capsys, m) == ""
+    if first_working:
+        m.job(state="resuming", tempo="active", mtime_ago=0)
+        assert _hook(monkeypatch, capsys, m) == ""  # native note has not landed yet
+    _worker_transcript(m, [61, 31, 1])
+    m.job(state="working" if first_working else "running", tempo="active", mtime_ago=0)
+    with monkeypatch.context() as patch:
+        patch.setattr(hooks_cli, "_HOOK_BUDGET", 200)
+        assert "restarted 3 times" not in _hook(monkeypatch, capsys, m)
+    record = state.read_cache(state.live_store_path())["sessions"][live.session_key(m.main)]
+    assert SHORT not in record.get("worker_loops", {})
+    assert _hook(monkeypatch, capsys, m) == _loop_line(3, "60s")
+    assert _hook(monkeypatch, capsys, m) == ""
+    if first_working:
+        reads = []
+        monkeypatch.setattr(workers, "restart_times", lambda *a, **kw: reads.append(a) or [])
+        m.job(state="working", tempo="active", mtime_ago=0, detail="next healthy step")
+        assert _hook(monkeypatch, capsys, m) == ""
+        assert reads == []  # the delivered loop does not keep the working retry pending
+
+
+def test_loop_doubling_uses_the_locked_told_count_and_prunes_only_unknown_workers():
+    worker = {"short": SHORT, "name": "night-run", "class": workers.RESTART_LOOP,
+              "age": 0.0, "loop_count": 6, "loop_span": 150.0,
+              "identity": "running/restart-loop/6", "restart_at": 100.0}
+    # A different raw state after an already delivered loop does not tell that loop again.
+    lines, quiet = workers.due({SHORT: "crashed/restart-loop/6"}, [worker], loops={SHORT: 6})
+    assert lines == [] and quiet == {SHORT: worker["identity"]}
+    lines, quiet = workers.due({}, [worker], loops={SHORT: 3})
+    assert lines == [worker] and quiet == {}
+    record = {"worker_loops": {SHORT: 3, "0f0f0f0f": 12}}
+    workers.save_told(record, {SHORT}, {}, [])
+    assert record["worker_loops"] == {SHORT: 3}  # observed is never the same as delivered
+    workers.save_told(record, {SHORT}, {}, lines)
+    assert record["worker_loops"] == {SHORT: 6}
+    assert record["worker_restarts"] == {SHORT: 100.0}
+
+
+def test_restart_times_use_only_native_notes_in_the_window_after_launch(tmp_path):
+    from live_helpers import write_jsonl
+    root = tmp_path / "projects"
+    path = root / "synthetic" / "worker-session.jsonl"
+    def note(at, **fields):
+        return {"type": "user", "isMeta": True, "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                "message": {"content": RESTART_TEXT}, **fields}
+    write_jsonl(path, [note(99), note(100), note(200), note(999), note(1000), note(1001),
+                       note(300, type="assistant"), note(400, isMeta=False)])
+    data = {"sessionId": "worker-session"}
+    assert workers.LOOP_WINDOW_SECONDS == 900 and workers.LOOP_RESTARTS == 3
+    assert workers.restart_times(root, data, 200, 1000) == [200, 999, 1000]
+    assert workers.restart_times(root, data, 0, 1000) == [100, 200, 999, 1000]
+
+
+def test_restart_times_read_only_the_last_256kb_of_a_regular_file(tmp_path, monkeypatch):
+    from live_helpers import write_jsonl
+    root = tmp_path / "projects"
+    path = root / "synthetic" / "worker-session.jsonl"
+    entry = {"type": "user", "isMeta": True, "timestamp": datetime.fromtimestamp(999, timezone.utc).isoformat(),
+             "message": {"content": RESTART_TEXT}}
+    write_jsonl(path, [entry, {"padding": "x" * (1 << 19)}, entry])
+    from pathlib import Path
+    original = Path.open
+    reads = []
+    class ReadSpy:
+        def __init__(self, handle):
+            self.handle = handle
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.handle.close()
+        def seek(self, *args):
+            return self.handle.seek(*args)
+        def read(self, size):
+            reads.append(size)
+            return self.handle.read(size)
+        def readline(self, size):
+            assert size <= (4 << 20) + 1  # the fallback scans bounded lines, not whole JSON
+            return self.handle.readline(size)
+    monkeypatch.setattr(Path, "open", lambda self, *a, **kw: ReadSpy(original(self, *a, **kw)))
+    data = {"sessionId": "worker-session"}
+    assert workers.restart_times(root, data, 0, 1000) == [999]
+    assert reads == [1 << 18]
+    path.unlink()
+    path.mkdir()
+    assert workers.restart_times(root, data, 0, 1000) == []
+    assert reads == [1 << 18]  # never open a directory or FIFO
+
+
+def test_healthy_worker_never_reads_restart_counts(tmp_path, monkeypatch, capsys):
+    reads = []
+    monkeypatch.setattr(workers, "restart_times", lambda *a, **kw: reads.append(a) or [])
+    m = Manager(tmp_path)
+    m.launched()
+    m.launched("0d0d0d0d", name="busy")
+    assert _hook(monkeypatch, capsys, m) == ""
+    m.job(state="working", tempo="active", mtime_ago=0, detail="new step")
+    m.job("0d0d0d0d", name="busy", state="blocked", needs="awaiting input", mtime_ago=0)
+    assert "waiting for an answer" in _hook(monkeypatch, capsys, m)
+    assert reads == []
+
+
+@pytest.mark.parametrize("state,tempo", [("crashed", "idle"), ("resuming", "active"),
+                                       ("running", "active"), ("working", "active")])
+def test_third_note_after_a_restart_transition_is_found(
+        tmp_path, monkeypatch, capsys, state, tempo):
+    m = Manager(tmp_path)
+    m.launched()
+    assert _hook(monkeypatch, capsys, m) == ""
+    _worker_transcript(m, None)
+    before = "running" if state == "resuming" else "resuming"
+    m.job(state=before, tempo="active", mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == ""
+    _worker_transcript(m, [61, 31, 1])
+    m.job(state=state, tempo=tempo, mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == _loop_line(3, "60s")
+
+
+def test_a_restart_loop_does_not_replace_a_permission_prompt(tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    m.launched()
+    assert _hook(monkeypatch, capsys, m) == ""
+    _worker_transcript(m, [61, 31, 1])
+    m.job(state="running", tempo="blocked", needs="approve Write: synthetic", mtime_ago=0)
+    assert "waiting for a permission approval (approve Write)" in _hook(monkeypatch, capsys, m)
+
+
+def test_expired_loop_returns_to_existing_crash_behavior(tmp_path, monkeypatch, capsys):
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    m = Manager(tmp_path)
+    m.launched()
+    assert _hook(monkeypatch, capsys, m) == ""
+    _worker_transcript(m, [61, 31, 1])
+    m.job(state="running", tempo="active", mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == _loop_line(3, "60s")
+    clock[0] += 901
+    m.job(state="crashed", tempo="idle", mtime_ago=0)
+    assert "exited unexpectedly" in _hook(monkeypatch, capsys, m)
+
+
+def test_the_idle_watcher_delivers_a_loop_once_and_leaves_doubling_to_the_hook(
+        tmp_path, monkeypatch, capsys):
+    m = _manager(tmp_path, monkeypatch, capsys)
+    _worker_transcript(m, [61, 31, 1])
+    m.job(state="running", tempo="active", mtime_ago=0)
+    assert Life(m).run() == 2
+    assert _loop_line(3, "60s") in capsys.readouterr().err
+    m.job(state="crashed", tempo="idle", mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == ""
+    life = Life(m, {2: lambda: setattr(life, "parent", 1)})
+    assert life.run() == 0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("count,told,due", [(3, 0, True), (4, 3, False), (5, 3, False),
+                                          (6, 3, True), (11, 6, False), (12, 6, True)])
+def test_restart_loop_repeats_only_at_doubling(count, told, due):
+    worker = {"short": SHORT, "class": workers.RESTART_LOOP, "age": 0,
+              "loop_count": count, "identity": f"running/restart-loop/{count}"}
+    lines, _quiet = workers.due({}, [worker], loops={SHORT: told})
+    assert bool(lines) is due
+
+
+
+def test_sixth_note_on_working_after_a_silently_recorded_fifth_restart_is_told(
+        tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path, launched_ago=300)
+    m.launched(ago=300)
+    assert _hook(monkeypatch, capsys, m) == ""
+    _worker_transcript(m, [151, 121, 91])
+    m.job(state="running", tempo="active", mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == _loop_line(3, "60s")
+    _worker_transcript(m, [151, 121, 91, 61, 31])
+    m.job(state="crashed", tempo="idle", mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == ""  # fifth count is recorded, never told
+    _worker_transcript(m, [151, 121, 91, 61, 31, 1])
+    m.job(state="working", tempo="active", mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == _loop_line(6, "2m")
+
+
+def test_an_unshown_working_loop_is_rechecked_against_the_current_window(
+        tmp_path, monkeypatch, capsys):
+    from agent_postmortem import hooks_cli, live, state
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    m = Manager(tmp_path)
+    m.launched()
+    assert _hook(monkeypatch, capsys, m) == ""
+    m.job(state="resuming", tempo="active", mtime_ago=0)
+    assert _hook(monkeypatch, capsys, m) == ""
+    _worker_transcript(m, [61, 31, 1])
+    m.job(state="working", tempo="active", mtime_ago=0)
+    with monkeypatch.context() as patch:
+        patch.setattr(hooks_cli, "_HOOK_BUDGET", 200)
+        assert "restarted 3 times" not in _hook(monkeypatch, capsys, m)
+    clock[0] += 901
+    text = _hook(monkeypatch, capsys, m)
+    assert "exited unexpectedly" in text and "restarted 3 times" not in text
+    record = state.read_cache(state.live_store_path())["sessions"][live.session_key(m.main)]
+    assert SHORT not in record.get("worker_loops", {})
+
+
+# --- a worker loses a background command to the native memory reaper ----------------------------
+
+LOW_MEMORY_SUMMARY = ('Background command "private synthetic command" was stopped because the '
+                      'system is running low on memory. private synthetic output')
+
+
+def _reaped_commands(m, *, summary=LOW_MEMORY_SUMMARY, stopped=False, tasks=(1,), status="killed"):
+    entries = [user(None, _ago(7200), "the task")]
+    for n in tasks:
+        task, tool = f"b{n:08d}", f"toolu_reap{n}"
+        entries.extend([
+            tool_use(None, _ago(3600), tool, "Bash", {"command": "synthetic-work",
+                                                       "run_in_background": True}),
+            tool_result(None, _ago(3600), tool, "backgrounded",
+                        toolUseResult={"backgroundTaskId": task}),
+        ])
+        if stopped:
+            entries.append(tool_use(None, _ago(100), f"toolu_stop{n}", "TaskStop",
+                                    {"task_id": task}))
+        entries.append(notification(_ago(90), task, tool, status, summary))
+    path = m.main.parent / f"{SHORT}-0000-4000-8000-000000000000.jsonl"
+    write_jsonl(path, entries)
+    m.job(state="working", tempo="active", created_ago=7200, mtime_ago=3600)
+    return path
+
+
+def _recheck_reaper(m):
+    gate_path = hook_gate._gate_path(str(m.main))
+    gate = json.loads(ap_state.read_private_bytes(gate_path))
+    gate["recheck_at"] = time.time() - 1
+    ap_state.write_private_bytes(gate_path, json.dumps(gate).encode())
+    # A new job signature must not make an already delivered command new again.
+    m.job(state="working", tempo="active", created_ago=7200, mtime_ago=3600)
+
+
+def test_a_workers_reaped_commands_are_told_once_each_across_rechecks(
+        tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    _reaped_commands(m, tasks=(1, 2))
+    expected = (f"WORKER night-run ({SHORT}) lost a background command 90s ago: Claude Code "
+                "stopped it because the system ran low on memory. The worker wakes with that "
+                f"notice; check that it reruns or reports the work: claude logs {SHORT}")
+    for _ in range(2):
+        assert _hook(monkeypatch, capsys, m) == expected
+        _recheck_reaper(m)
+    assert _hook(monkeypatch, capsys, m) == ""
+    _recheck_reaper(m)
+    assert _hook(monkeypatch, capsys, m) == ""
+    # A later command has its own identity; neither earlier one comes back after it.
+    _reaped_commands(m, tasks=(1, 2, 3))
+    _recheck_reaper(m)
+    assert _hook(monkeypatch, capsys, m) == expected
+    _recheck_reaper(m)
+    assert _hook(monkeypatch, capsys, m) == ""
+
+
+@pytest.mark.parametrize("summary,stopped,status", [
+    pytest.param("Background command was killed for another reason", False, "killed", id="other-reason"),
+    pytest.param(LOW_MEMORY_SUMMARY, True, "killed", id="worker-issued-TaskStop"),
+    pytest.param(LOW_MEMORY_SUMMARY, False, "failed", id="non-killed-reason-phrase"),
+])
+def test_other_kills_and_a_workers_own_taskstop_add_no_manager_line(
+        tmp_path, monkeypatch, capsys, summary, stopped, status):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    _reaped_commands(m, summary=summary, stopped=stopped, status=status)
+    assert _hook(monkeypatch, capsys, m) == ""
+    _recheck_reaper(m)
+    assert _hook(monkeypatch, capsys, m) == ""
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["known-command", "before-launch-result"])
+def test_a_workers_own_taskstop_survives_the_stop_history_cache_bound(
+        tmp_path, monkeypatch, capsys, early):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m, stopped=True)
+    if early:
+        entries = [json.loads(line) for line in path.read_text().splitlines()]
+        launch_result = entries.pop(2)
+        write_jsonl(path, [*entries, launch_result])
+    assert _hook(monkeypatch, capsys, m) == ""  # facts have now been serialized and restored
+    later_stops = [tool_use(None, _ago(30), f"toolu_other{n}", "TaskStop",
+                           {"task_id": f"c{n:08d}"}) for n in range(200)]
+    write_jsonl(path, later_stops, mode="a")
+    _recheck_reaper(m)
+    assert _hook(monkeypatch, capsys, m) == ""
+
+
+def test_a_stale_reaped_observation_is_suppressed_under_the_delivery_lock():
+    first = {"short": SHORT, "identity": "working/low_memory/b00000001",
+             "class": workers.LOW_MEMORY, "age": 90, "command_task": "b00000001"}
+    second = {**first, "identity": "working/low_memory/b00000002", "command_task": "b00000002"}
+    record = {}
+    workers.save_told(record, [SHORT], {}, [first, second])
+    # The state has advanced to B, but a concurrent channel still holds its observation of A.
+    assert workers.due(record["workers"], [first], commands=record["worker_commands"]) == ([], {})
+
+
+def test_a_reaped_command_recorded_quietly_does_not_hide_the_next_one():
+    old = {"short": SHORT, "identity": "working/low_memory/b00000001",
+           "class": workers.LOW_MEMORY, "age": 2 * 86400, "command_task": "b00000001"}
+    lines, quiet = workers.due({}, [old])
+    assert lines == []
+    record = {}
+    workers.save_told(record, [SHORT], quiet, lines)
+    assert record["worker_commands"][SHORT] == ["b00000001"]
+
+
+def test_the_reaper_check_keeps_the_existing_stall_read_budget(tmp_path, monkeypatch, capsys):
+    import os
+
+    from agent_postmortem import hooks_cli, live, status
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    reads = []
+    original = live.Tail.read
+    opened = os.open
+    fallback_reads = []
+
+    def opened_worker(target, *args, **kwargs):
+        if target == path:
+            fallback_reads.append(target)
+        return opened(target, *args, **kwargs)
+
+    def read(tail, *args, **kwargs):
+        if tail.path == path:
+            reads.append(tail.path)
+        return original(tail, *args, **kwargs)
+
+    monkeypatch.setattr(live.Tail, "read", read)
+    monkeypatch.setattr(os, "open", opened_worker)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert fallback_reads == [path]  # one bounded stop-history read consumes the full-read budget
+    assert reads == []  # do not add a STALLED snapshot read of the same transcript
+    _recheck_reaper(m)
+    monkeypatch.setattr(hooks_cli, "_STALL_READ_BYTES", 1)
+    monkeypatch.setattr(hooks_cli, "_unread_bytes", lambda main, cache: 2)
+    monkeypatch.setattr(status, "_job_stall", lambda *a, **k: pytest.fail("oversized read"))
+    assert _hook(monkeypatch, capsys, m) == ""
+
+
+def test_an_idle_manager_is_woken_once_for_a_workers_reaped_command(
+        tmp_path, monkeypatch, capsys):
+    m = _manager(tmp_path, monkeypatch, capsys)
+    life = Life(m, {2: lambda: _reaped_commands(m)})
+    assert life.run() == 2
+    assert "lost a background command" in capsys.readouterr().err
+    _recheck_reaper(m)
+    assert _hook(monkeypatch, capsys, m) == ""
+
+
+@pytest.mark.parametrize("after", ["working", "done"])
+def test_a_reaped_command_is_told_when_the_idle_worker_immediately_wakes(
+        tmp_path, monkeypatch, capsys, after):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])  # command still runs while its worker is idle
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=100)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    write_jsonl(path, [notification(_ago(1), "b00000001", "toolu_reap1", "killed",
+                                    LOW_MEMORY_SUMMARY)], mode="a")
+    m.job(state="working", tempo="active", created_ago=7200)
+    if after == "done":
+        m.job(state="done", tempo="idle", created_ago=7200)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+    m.job(state="working", tempo="active", created_ago=7200)
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+
+
+def test_a_changed_job_tells_an_unrecorded_reaper_notice_after_launch(
+        tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=10)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    write_jsonl(path, entries[-1:], mode="a")  # older than the job look, still after launch
+    m.job(state="working", tempo="active", created_ago=7200)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+
+
+@pytest.mark.parametrize("state", ["running", "resuming"])
+def test_an_unclassified_restart_job_still_tells_its_new_reaper_notice(
+        tmp_path, monkeypatch, capsys, state):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])  # no restart note and no command end yet
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=100)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    write_jsonl(path, [notification(_ago(1), "b00000001", "toolu_reap1", "killed",
+                                    LOW_MEMORY_SUMMARY)], mode="a")
+    m.job(state=state, tempo="idle", created_ago=7200)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    m.job(state="working", tempo="active", created_ago=7200)
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+
+
+def test_an_unchanged_recent_job_does_not_read_its_transcript(
+        tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    write_jsonl(path, [user(None, _ago(7200), "the task")])
+    m.job(state="working", tempo="active", created_ago=7200)
+    assert _hook(monkeypatch, capsys, m) == ""
+    reads = []
+    original = Path.open
+
+    def opened(target, *args, **kwargs):
+        if target == path:
+            reads.append(target)
+        return original(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    assert _hook(monkeypatch, capsys, m) == ""
+    assert _hook(monkeypatch, capsys, m) == ""
+    assert reads == []
+
+
+def test_changed_job_reaper_read_is_bounded_and_accepts_notice_without_launch(
+        tmp_path, monkeypatch):
+    from pathlib import Path
+
+    root = tmp_path / "projects"
+    path = root / "synthetic" / "worker-session.jsonl"
+    notice = notification(datetime.fromtimestamp(999, timezone.utc), "b00000001",
+                          "toolu_reap1", "killed", LOW_MEMORY_SUMMARY)
+    old = notification(datetime.fromtimestamp(998, timezone.utc), "b00000002",
+                       "toolu_reap2", "killed", LOW_MEMORY_SUMMARY)
+    write_jsonl(path, [old, {"padding": "x" * (1 << 19)}, notice])
+    original = Path.open
+    reads = []
+
+    class ReadSpy:
+        def __init__(self, handle):
+            self.handle = handle
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.handle.close()
+        def seek(self, *args):
+            return self.handle.seek(*args)
+        def read(self, size):
+            reads.append(size)
+            return self.handle.read(size)
+        def readline(self, size):
+            assert size <= (4 << 20) + 1  # the fallback scans bounded lines, not whole JSON
+            return self.handle.readline(size)
+
+    monkeypatch.setattr(Path, "open", lambda self, *a, **kw: ReadSpy(original(self, *a, **kw)))
+    data = {"sessionId": "worker-session"}
+    # The lower bound is inclusive worker launch minus the usual five seconds of slack.
+    assert hooks_cli.reaped_commands_since(root, data, 1004) == [("b00000001", 999)]
+    assert hooks_cli.reaped_commands_since(root, data, 1004.001) == []
+    assert reads == [1 << 18, 1 << 18]
+    path.unlink()
+    path.mkdir()
+    assert hooks_cli.reaped_commands_since(root, data, 0) == []
+    assert reads == [1 << 18, 1 << 18]  # never open a directory or FIFO
+
+
+def test_multiple_reaped_commands_survive_the_changed_job_delivery_budget(
+        tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    write_jsonl(path, [user(None, _ago(7200), "the task")])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=100)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    notices = [notification(_ago(1), f"b{n:08d}", f"toolu_reap{n}", "killed",
+                            LOW_MEMORY_SUMMARY) for n in (1, 2)]
+    write_jsonl(path, notices, mode="a")
+    m.job(state="done", tempo="idle", created_ago=7200)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+
+
+
+
+def test_a_partial_reaper_notice_is_delivered_after_a_later_job_update(
+        tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=300)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    gate_path = hook_gate._gate_path(str(m.main))
+    gate = json.loads(ap_state.read_private_bytes(gate_path))
+    gate["pending"] = False
+    gate.pop("recheck_at", None)
+    ap_state.write_private_bytes(gate_path, json.dumps(gate).encode())
+    original = hooks_cli._post_tool_check_with_inventory
+    calls = []
+
+    def checked(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(hooks_cli, "_post_tool_check_with_inventory", checked)
+    notice = json.dumps(notification(_ago(250), "b00000001", "toolu_reap1", "killed",
+                                     LOW_MEMORY_SUMMARY))
+    # Relative times 100 -> 200 -> 250: the notice at 150 is incomplete at the middle look.
+    with path.open("a") as handle:
+        handle.write(notice[:-1])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=200)
+    assert _hook(monkeypatch, capsys, m) == ""
+    assert calls == [True]  # even an incomplete final notice must open the full check
+    with path.open("a") as handle:
+        handle.write("}\n")
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=150)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+
+
+def test_a_recorded_reaper_notice_does_not_reopen_the_changed_job_gate(
+        tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=100)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    _hook(monkeypatch, capsys, m)  # consume any delivery identity still due
+    gate_path = hook_gate._gate_path(str(m.main))
+    gate = json.loads(ap_state.read_private_bytes(gate_path))
+    gate["pending"] = False
+    gate.pop("recheck_at", None)
+    ap_state.write_private_bytes(gate_path, json.dumps(gate).encode())
+    original = hooks_cli._post_tool_check_with_inventory
+    calls = []
+
+    def checked(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(hooks_cli, "_post_tool_check_with_inventory", checked)
+    # The job mtime remains before the old notice, so a time-only gate falsely reopens.
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=95)
+    assert _hook(monkeypatch, capsys, m) == ""
+    assert calls == []
+    write_jsonl(path, [notification(_ago(80), "b00000002", "toolu_reap2", "killed",
+                                    LOW_MEMORY_SUMMARY)], mode="a")
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=85)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["no-cache", "retained-facts"])
+def test_a_workers_own_taskstop_before_the_notice_tail_adds_no_manager_line(
+        tmp_path, monkeypatch, capsys, cached):
+    from agent_postmortem import live
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m, stopped=True)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    if cached:
+        facts = live.MainFacts()
+        facts.update(entries[:-1])
+        info = path.stat()
+        cache = ap_state.read_cache(ap_state.live_store_path())
+        cache.setdefault("transcripts", {})[str(path)] = {
+            "facts_version": live.MAIN_FACTS_VERSION, "inode": info.st_ino,
+            "offset": info.st_size, "facts": facts.to_dict(), "seen": time.time(),
+        }
+        with ap_state.cache_transaction(ap_state.live_store_path()) as saved:
+            saved.update(cache)
+    write_jsonl(path, [{"type": "progress", "padding": "x" * 2048}] * 160, mode="a")
+    write_jsonl(path, entries[-1:], mode="a")
+    # A recent changed job takes the notice-tail path, without the full STALLED read.
+    m.job(state="working", tempo="active", created_ago=7200, mtime_ago=1)
+    assert _hook(monkeypatch, capsys, m) == ""
+
+
+def test_the_reaper_gate_decodes_only_notice_word_lines(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    path = root / "synthetic" / "worker-session.jsonl"
+    notice = notification(datetime.fromtimestamp(150, timezone.utc), "b00000001",
+                          "toolu_reap1", "killed", LOW_MEMORY_SUMMARY)
+    write_jsonl(path, [{"ordinary": "progress"}, notice, {"ordinary": "more progress"}])
+    original = json.loads
+    decoded = []
+
+    def loads(raw, *args, **kwargs):
+        assert workers.REAPED_WORDS in raw
+        decoded.append(raw)
+        return original(raw, *args, **kwargs)
+
+    monkeypatch.setattr(workers.json, "loads", loads)
+    data = {"sessionId": "worker-session"}
+    assert workers.reaped_notice_since(root, data, 100, now=time.time())
+    assert len(decoded) == 1
+    assert not workers.reaped_notice_since(root, data, 100, ["b00000001"], now=time.time())
+    assert len(decoded) == 1  # handled task ids need no JSON decode
+
+
+@pytest.mark.parametrize("boundary", ["size", "line", "deadline", "partial"])
+def test_an_incomplete_worker_stop_scan_adds_no_reaper_claim(tmp_path, monkeypatch, boundary):
+    root = tmp_path / "projects"
+    path = root / "synthetic" / "worker-session.jsonl"
+    notice = notification(datetime.fromtimestamp(150, timezone.utc), "b00000001",
+                          "toolu_reap1", "killed", LOW_MEMORY_SUMMARY)
+    if boundary == "line":
+        write_jsonl(path, [{"padding": "x" * ((4 << 20) + 1)}, notice])
+    else:
+        write_jsonl(path, [{"ordinary": "progress"}, notice])
+    if boundary == "size":
+        monkeypatch.setattr(hooks_cli, "_STALL_READ_BYTES", path.stat().st_size - 1)
+    if boundary == "partial":
+        with path.open("ab") as handle:
+            handle.write(b'{"ordinary": "incomplete')
+    deadline = 0.0 if boundary == "deadline" else None
+    assert hooks_cli.reaped_commands_since(root, {"sessionId": "worker-session"}, 100,
+                                           deadline=deadline) == []
+
+
+@pytest.mark.parametrize("first", ["notice", "own-stop", "cached-own-stop"])
+def test_worker_notice_fallbacks_share_one_full_read_and_defer_the_rest(
+        tmp_path, monkeypatch, capsys, first):
+    import os
+
+    from agent_postmortem import live
+
+    m = Manager(tmp_path)
+    paths = []
+    for index, short in enumerate((SHORT, "a1b2c3d5"), 1):
+        m.launched(short, ago=7200, name=f"worker-{index}")
+        task = f"b{index:08d}"
+        entries = [user(None, _ago(7200), "the task")]
+        if index == 1 and first != "notice":
+            entries.append(tool_use(None, _ago(100), "toolu_ownstop", "TaskStop",
+                                    {"task_id": task}))
+        path = m.main.parent / f"{short}-0000-4000-8000-000000000000.jsonl"
+        write_jsonl(path, entries)
+        if index == 1 and first == "cached-own-stop":
+            facts = live.MainFacts()
+            facts.update(entries)
+            with ap_state.cache_transaction(ap_state.live_store_path()) as saved:
+                saved.setdefault("transcripts", {})[str(path)] = {
+                    "facts_version": live.MAIN_FACTS_VERSION, "inode": path.stat().st_ino,
+                    "offset": path.stat().st_size, "facts": facts.to_dict(),
+                }
+        # Two individually eligible files exceed the shared 32 MB budget together.
+        write_jsonl(path, [{"type": "progress", "padding": "x" * 2048}] * 10000, mode="a")
+        write_jsonl(path, [notification(_ago(90), task, f"toolu_reap{index}", "killed",
+                                        LOW_MEMORY_SUMMARY)], mode="a")
+        m.job(short, state="done", tempo="idle", created_ago=7200, mtime_ago=100,
+              name=f"worker-{index}")
+        paths.append(path)
+    original = os.open
+    full_reads = []
+
+    def opened(path, flags, *args, **kwargs):
+        if path in paths:
+            full_reads.append(path)
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opened)
+    _hook(monkeypatch, capsys, m)
+    assert full_reads == [paths[1] if first == "cached-own-stop" else paths[0]]
+    assert sum(path.stat().st_size for path in full_reads) <= 32 << 20
+    expected = {SHORT: ["b00000001"], "a1b2c3d5": ["b00000002"]}
+    if first != "notice":
+        del expected[SHORT]
+    for _ in range(5):
+        record = ap_state.read_cache(ap_state.live_store_path())["sessions"][live.session_key(m.main)]
+        if record.get("worker_commands") == expected:
+            break
+        full_reads.clear()
+        _hook(monkeypatch, capsys, m)
+        assert len(full_reads) <= 1
+        assert sum(path.stat().st_size for path in full_reads) <= 32 << 20
+    assert record.get("worker_commands") == expected  # deferred candidates remain reachable
+
+
+def test_a_notice_fallback_leaves_the_full_stall_read_for_the_next_call(
+        tmp_path, monkeypatch, capsys):
+    from agent_postmortem import status
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    _reaped_commands(m)
+    stall_reads = []
+
+    def stalled(*args, **kwargs):
+        stall_reads.append(args[0])
+        return status.STALL_UNKNOWN
+
+    monkeypatch.setattr(status, "_job_stall", stalled)
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert stall_reads == []  # the fallback already consumed this call's one full worker read
+    gate = json.loads(ap_state.read_private_bytes(hook_gate._gate_path(str(m.main))))
+    assert gate["recheck_at"] > time.time()  # keep the existing working-worker recheck clock
+    _hook(monkeypatch, capsys, m)
+    assert len(stall_reads) == 1  # the ordinary rotating stall read resumes on the next check
+
+
+@pytest.mark.parametrize("cut", ["last-brace", "before-memory", "early"])
+def test_a_partial_reaper_notice_finishes_without_another_job_update(
+        tmp_path, monkeypatch, capsys, cut):
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=300)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    notice = json.dumps(entries[-1])
+    boundary = {"last-brace": len(notice) - 1,
+                "before-memory": notice.index("low on memory"), "early": 20}[cut]
+    with path.open("a") as handle:
+        handle.write(notice[:boundary])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=200)
+    assert _hook(monkeypatch, capsys, m) == ""
+    signature = workers.job_signature(workers.job_file(m.jobs, SHORT))
+    gate = json.loads(ap_state.read_private_bytes(hook_gate._gate_path(str(m.main))))
+    assert gate["pending"]
+    assert gate["workers"][SHORT][:2] != signature
+    with path.open("a") as handle:
+        handle.write(notice[boundary:] + "\n")
+    # Completing the transcript line is the only write between these two hook calls.
+    assert "lost a background command" in _hook(monkeypatch, capsys, m)
+    assert workers.job_signature(workers.job_file(m.jobs, SHORT)) == signature
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+
+
+@pytest.mark.parametrize("cut", ["last-brace", "before-memory", "early"])
+def test_an_unfinished_worker_line_expires_in_gate_and_full_notice_checks(tmp_path, cut):
+    import os
+
+    root = tmp_path / "projects"
+    path = root / "synthetic" / "worker-session.jsonl"
+    path.parent.mkdir(parents=True)
+    notice = json.dumps(notification(_ago(1), "b00000001", "toolu_reap1", "killed",
+                                     LOW_MEMORY_SUMMARY))
+    boundary = {"last-brace": len(notice) - 1,
+                "before-memory": notice.index("low on memory"), "early": 20}[cut]
+    path.write_text(notice[:boundary])
+    data = {"sessionId": "worker-session"}
+    now = time.time()
+    assert workers.reaped_notice_since(root, data, now - 7200, now=now)
+    check = hooks_cli._WorkerCheck()
+    assert hooks_cli.reaped_commands_since(root, data, 0, budget=check) == []
+    assert check.reap_deferred == {"worker-session"}
+
+    stamp = now - 600
+    os.utime(path, (stamp, stamp))
+    assert not workers.reaped_notice_since(root, data, now - 7200, now=now)
+    check = hooks_cli._WorkerCheck()
+    assert hooks_cli.reaped_commands_since(root, data, 0, budget=check) == []
+    assert check.reap_deferred == set()
+
+
+def test_an_expired_unfinished_worker_line_releases_the_job_signature(
+        tmp_path, monkeypatch, capsys):
+    import os
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=300)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    with path.open("a") as handle:
+        handle.write(json.dumps(entries[-1])[:-1])
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=200)
+    assert _hook(monkeypatch, capsys, m) == ""
+    gate_path = hook_gate._gate_path(str(m.main))
+    gate = json.loads(ap_state.read_private_bytes(gate_path))
+    signature = workers.job_signature(workers.job_file(m.jobs, SHORT))
+    assert gate["pending"]
+    assert gate["workers"][SHORT][:2] != signature
+
+    stamp = time.time() - 600
+    os.utime(path, (stamp, stamp))
+    assert _hook(monkeypatch, capsys, m) == ""
+    gate = json.loads(ap_state.read_private_bytes(gate_path))
+    assert gate["workers"][SHORT][:2] == signature
+    # A full check may queue its send cursor once; the unchanged follow-up must settle.
+    assert _hook(monkeypatch, capsys, m) == ""
+    gate = json.loads(ap_state.read_private_bytes(gate_path))
+    assert not gate["pending"]
+
+
+def test_a_self_stopped_reaper_notice_with_busy_job_does_not_starve_a_stalled_sibling(
+        tmp_path, monkeypatch, capsys):
+    import os
+
+    from agent_postmortem import live, status
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m, stopped=True)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    write_jsonl(path, [{"type": "progress", "padding": "x" * 2048}] * 160, mode="a")
+    write_jsonl(path, entries[-1:], mode="a")
+    assert b'"TaskStop"' not in path.read_bytes()[-(1 << 18):]
+    sibling = "a1b2c3d5"
+    m.launched(sibling, ago=7200, name="stalled-sibling")
+    m.job(sibling, state="working", tempo="idle", created_ago=7200, mtime_ago=2400,
+          name="stalled-sibling")
+    sibling_path = m.main.parent / f"{sibling}-0000-4000-8000-000000000000.jsonl"
+    write_jsonl(sibling_path, [{}])
+    original = os.open
+    full_reads = []
+    stall_reads = []
+
+    def opened(opened_path, flags, *args, **kwargs):
+        if opened_path == path:
+            full_reads.append(path)
+        return original(opened_path, flags, *args, **kwargs)
+
+    def stalled(main, *args, **kwargs):
+        stall_reads.append(main)
+        assert main == sibling_path
+        return {"idle_seconds": 2400, "waiting_on_stdin": 1}
+
+    monkeypatch.setattr(os, "open", opened)
+    monkeypatch.setattr(status, "_job_stall", stalled)
+    texts = []
+    for _ in range(2):
+        # Every check sees a changed job, while the same self-stop notice remains in its tail.
+        m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=1)
+        texts.append(_hook(monkeypatch, capsys, m))
+        assert "lost a background command" not in texts[-1]
+    assert any(f"({sibling}) stalled:" in text for text in texts), texts
+    assert stall_reads == [sibling_path]
+    assert full_reads == [path]  # the first scan's stop facts survive the next job update
+    saved = ap_state.read_cache(ap_state.live_store_path())
+    assert str(path) not in saved.get("transcripts", {})  # no STALLED facts hid a repeated scan
+    scan = saved["sessions"][live.session_key(m.main)]["worker_command_scans"][path.stem]
+    assert scan["stopped"] == ["b00000001"]
+    assert scan["checked"] == ["b00000001"]
+
+
+def test_a_shrunken_self_stop_transcript_does_not_keep_starving_a_stalled_sibling(
+        tmp_path, monkeypatch, capsys):
+    import os
+
+    from agent_postmortem import live, status
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m, stopped=True)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    write_jsonl(path, [{"type": "progress", "padding": "x" * 4096}] * 160, mode="a")
+    write_jsonl(path, entries[-1:], mode="a")
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=1)
+    assert "finished" in _hook(monkeypatch, capsys, m)
+    old_info = path.stat()
+    saved = ap_state.read_cache(ap_state.live_store_path())
+    old_scan = saved["sessions"][live.session_key(m.main)]["worker_command_scans"][path.stem]
+    assert old_scan["offset"] == old_info.st_size
+    assert old_scan["stopped"] == ["b00000001"]
+
+    _reaped_commands(m, stopped=True, tasks=(2,))  # truncate in place, with a different task
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    write_jsonl(path, [{"type": "progress", "padding": "x" * 2048}] * 160, mode="a")
+    write_jsonl(path, entries[-1:], mode="a")
+    assert path.stat().st_ino == old_info.st_ino
+    assert path.stat().st_size < old_info.st_size
+    assert b'"TaskStop"' not in path.read_bytes()[-(1 << 18):]
+    sibling = "a1b2c3d5"
+    m.launched(sibling, ago=7200, name="stalled-sibling")
+    m.job(sibling, state="working", tempo="idle", created_ago=7200, mtime_ago=2400,
+          name="stalled-sibling")
+    sibling_path = m.main.parent / f"{sibling}-0000-4000-8000-000000000000.jsonl"
+    write_jsonl(sibling_path, [{}])
+    original = os.open
+    full_reads = []
+
+    def opened(opened_path, flags, *args, **kwargs):
+        if opened_path == path:
+            full_reads.append(path)
+        return original(opened_path, flags, *args, **kwargs)
+
+    def stalled(main, *args, **kwargs):
+        assert main == sibling_path
+        return {"idle_seconds": 2400, "waiting_on_stdin": 1}
+
+    monkeypatch.setattr(os, "open", opened)
+    monkeypatch.setattr(status, "_job_stall", stalled)
+    texts = []
+    for _ in range(2):
+        m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=1)
+        texts.append(_hook(monkeypatch, capsys, m))
+        assert "lost a background command" not in texts[-1]
+    assert any(f"({sibling}) stalled:" in text for text in texts), texts
+    assert full_reads == [path]
+    saved = ap_state.read_cache(ap_state.live_store_path())
+    scan = saved["sessions"][live.session_key(m.main)]["worker_command_scans"][path.stem]
+    assert scan["offset"] == path.stat().st_size
+    assert scan["stopped"] == ["b00000002"]  # discard facts from before the truncation
+    assert scan["checked"] == ["b00000002"]
+
+
+@pytest.mark.parametrize("growth", [0, 100], ids=["same-look", "later-look"])
+def test_a_concurrent_worker_stop_scan_preserves_both_channels_positive_facts(
+        tmp_path, monkeypatch, capsys, growth):
+    from agent_postmortem import live
+
+    m = Manager(tmp_path)
+    m.launched(ago=7200)
+    path = _reaped_commands(m, stopped=True)
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    write_jsonl(path, entries[:-1])
+    # Another channel can check a different notice from the same worker before delivery.
+    write_jsonl(path, [tool_use(None, _ago(80), "toolu_stop2", "TaskStop",
+                                 {"task_id": "b00000002"})], mode="a")
+    write_jsonl(path, [{"type": "progress", "padding": "x" * 2048}] * 160, mode="a")
+    write_jsonl(path, entries[-1:], mode="a")
+    m.job(state="done", tempo="idle", created_ago=7200, mtime_ago=1)
+    original = hooks_cli.reaped_commands_since
+
+    def concurrent(*args, **kwargs):
+        result = original(*args, **kwargs)
+        scan = kwargs["budget"].reap_scans[path.stem]
+        if growth:
+            write_jsonl(path, [{"padding": "x" * growth}], mode="a")
+        with ap_state.cache_transaction(ap_state.live_store_path()) as saved:
+            record = saved.setdefault("sessions", {}).setdefault(live.session_key(m.main), {})
+            record.setdefault("worker_command_scans", {})[path.stem] = {
+                **scan, "offset": path.stat().st_size,
+                "stopped": ["b00000002"], "checked": ["b00000002"],
+            }
+        return result
+
+    monkeypatch.setattr(hooks_cli, "reaped_commands_since", concurrent)
+    assert "lost a background command" not in _hook(monkeypatch, capsys, m)
+    saved = ap_state.read_cache(ap_state.live_store_path())
+    scan = saved["sessions"][live.session_key(m.main)]["worker_command_scans"][path.stem]
+    assert scan["offset"] == path.stat().st_size
+    assert scan["stopped"] == ["b00000001", "b00000002"]
+    assert scan["checked"] == (["b00000001", "b00000002"] if not growth else ["b00000002"])

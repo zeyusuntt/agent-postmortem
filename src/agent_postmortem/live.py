@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import commands, disclosure, ledger, markers, reader, severity, state, workers
 from .detectors.base import PARENT_SENTINEL_WINDOW_SECONDS, PARENT_STOP_WINDOW_SECONDS
-from .detectors.missing_artifact import artifact_paths, is_placeholder
+from .detectors.missing_artifact import artifact_absence, artifact_paths
 from .redact import Redactor
 
 _AGENT_FILE_RE = re.compile(r"^agent-(a[0-9a-f]{16})\.jsonl$")
@@ -412,11 +412,14 @@ _ENVELOPE_RE = {
     "status": re.compile(r"<status>(.*?)</status>", re.DOTALL),
     "summary": re.compile(r"<summary>(.*?)</summary>", re.DOTALL),
 }
+_EXIT_CODE_TAG_RE = re.compile(r"<exit-code>(.*?)</exit-code>", re.DOTALL)
 
 
 # docs/DESIGN.md 4.14.8: the shape of the main-transcript facts kept in the live store; a stored
 # entry of another version is read again from the transcript (2: workflow task ids, 0.4)
-MAIN_FACTS_VERSION = 10  # 10: when this tool last ran here; 9: the workers it launched, its
+MAIN_FACTS_VERSION = 12  # 12: low-memory ends, fixed metadata dedupe and durable own stops
+# 11: command text, native end time and exit code, replaying older facts
+# 10: when this tool last ran here; 9: the workers it launched, its
 # Monitors' task ids, quiet commands; 3: a workflow's latest launch with its tool-use id and status;
 # 4: the session's backgrounded shell commands and their native ends (4.14.4); 5: early ends kept
 # per tool-use id and a timeout-moved command aged from its start (4 never released); 6: each
@@ -455,7 +458,9 @@ class MainFacts:
     # notice must name, and a synchronous result's own status (4.14.4)
     workflow_tasks: dict[str, dict] = field(default_factory=dict)
     # background task id -> {tool, ts, end} of each shell command the session backgrounded: its
-    # launch's tool-use id and time, and its native end word, None while none is known (4.14.4)
+    # launch's tool-use id and time, and its native end word, None while none is known (4.14.4).
+    # Version 12 adds low_memory and self_stopped beside command text, end_ts and exit_code;
+    # older facts replay the transcript, including notices whose summary was not retained.
     shells: dict[str, dict] = field(default_factory=dict)
     # task id -> {ends: {tool-use id or "": status}, n: arrival} of notices no launch of this
     # session claimed yet: a command's end can be written before the tool result naming its task
@@ -532,6 +537,11 @@ class MainFacts:
                     elif name == "TaskStop":
                         ids = tuple(str(v) for v in tool_input.values() if isinstance(v, str))
                         self.task_stops.append((ts, ids))
+                        for task_id in ids:
+                            for table in (self.shells, self.early_ends):
+                                command = table.get(task_id)
+                                if isinstance(command, dict):
+                                    command["self_stopped"] = True
                     elif name == "Workflow" and isinstance(block.get("id"), str):
                         self.launches.setdefault("wf:" + block["id"], {"ts": ts})
                     elif name == "Bash" and isinstance(block.get("id"), str):
@@ -625,37 +635,54 @@ class MainFacts:
                 started = ts - waited / 1000
             self.shells[task_id] = {"tool": tool_id, "ts": started, "end": None}
             pending = self.pending_bash.pop(tool_id, None)
+            if isinstance(pending, dict) and isinstance(pending.get("command"), str):
+                self.shells[task_id]["command"] = pending["command"]
             outputs = list(pending.get("outputs") or []) if isinstance(pending, dict) else []
             task_output = _TASK_OUTPUT_RE.search(_block_text(block))
             if task_output:
                 outputs.insert(0, task_output.group(1))
             self.shells[task_id]["outputs"] = outputs
+            if isinstance(pending, dict) and "stdin_supplied" in pending:
+                self.shells[task_id]["stdin_supplied"] = pending["stdin_supplied"] is True
             if isinstance(pending, dict) and pending.get("quiet"):
                 self.shells[task_id]["quiet"] = True
             if isinstance(pending, dict) and isinstance(pending.get("end_only"), str):
                 self.shells[task_id]["end_only"] = pending["end_only"]
             if isinstance(pending, dict) and isinstance(pending.get("sleep_first"), (int, float)):
                 self.shells[task_id]["sleep_first"] = pending["sleep_first"]
+            if isinstance(pending, dict) and isinstance(pending.get("waits"), str):
+                self.shells[task_id]["waits"] = pending["waits"]
             # what is not redirected goes to the task output file: with none named (an older
             # Claude Code), that part of the output cannot be watched; with the
             # call itself no longer kept, its redirects are unknown
             if not task_output or not isinstance(pending, dict) or pending.get("unknown"):
                 self.shells[task_id]["unknown_outputs"] = True
             early = self.early_ends.pop(task_id, None)
+            if (isinstance(early, dict) and early.get("self_stopped")) \
+                    or any(task_id in ids for _ts, ids in self.task_stops):
+                self.shells[task_id]["self_stopped"] = True
             ends = early.get("ends") if isinstance(early, dict) else None
             if isinstance(ends, dict):
                 # the launch's own notice first, as for a known command; a leftover one else
                 end = ends.get(tool_id) or ends.get("")
                 if isinstance(end, str) and end:
                     self.shells[task_id]["end"] = end
+                    metadata = early.get("metadata")
+                    metadata = metadata.get(tool_id if ends.get(tool_id) else "") \
+                        if isinstance(metadata, dict) else None
+                    if isinstance(metadata, dict):
+                        self.shells[task_id].update(metadata)
         stopped = result.get("task_id")
         if result.get("task_type") == "local_bash" and isinstance(stopped, str) \
                 and block.get("is_error") is not True:
             shell = self.shells.get(stopped)
-            if isinstance(shell, dict) and not shell.get("end"):
-                shell["end"] = "stopped"
+            if isinstance(shell, dict):
+                shell["self_stopped"] = True
+                if not shell.get("end"):
+                    shell.update(end="stopped", end_ts=ts, exit_code=None, low_memory=False)
 
-    def _command_end(self, task_ids: list[str], tool: str, status: str) -> bool:
+    def _command_end(self, task_ids: list[str], tool: str, status: str,
+                     metadata: dict | None = None) -> bool:
         """A notice's end for each background command it names, under the task id its launch
         named and, when the notice names a tool-use id, the launch's own. One naming none (the
         previous session's leftovers: "no completion record was found") only ends a command
@@ -674,14 +701,17 @@ class MainFacts:
                     del self.crons[f"monitor:{task_id}"]
                     continue
                 if not disclosure.is_canonical_id("agent", task_id):
-                    self._early_end(task_id, tool, status)
+                    self._early_end(task_id, tool, status, metadata)
                 continue
             named = True
             if status and (tool == shell.get("tool") or (not tool and not shell.get("end"))):
+                details = _command_end_metadata(shell.get("end"), shell, status, metadata)
                 shell["end"] = status
+                shell.update(details)
         return named
 
-    def _early_end(self, task_id: str, tool: str, status: str) -> None:
+    def _early_end(self, task_id: str, tool: str, status: str,
+                   metadata: dict | None = None) -> None:
         """Keep the newest `_EARLY_ENDS_KEPT` by an arrival number stored with each: the live
         store is written with sorted keys, so dict order does not survive a restore."""
         if not task_id or not status:
@@ -695,8 +725,19 @@ class MainFacts:
         entry = self.early_ends.get(task_id)
         ends = entry.get("ends") if isinstance(entry, dict) else None
         ends = dict(ends) if isinstance(ends, dict) else {}
+        previous_status = ends.get(tool)
         ends[tool] = status  # per tool-use id: a later notice of the same one replaces it
         self.early_ends[task_id] = {"ends": ends, "n": newest + 1}
+        if (isinstance(entry, dict) and entry.get("self_stopped")) \
+                or any(task_id in ids for _ts, ids in self.task_stops):
+            self.early_ends[task_id]["self_stopped"] = True
+        details = entry.get("metadata") if isinstance(entry, dict) else None
+        details = dict(details) if isinstance(details, dict) else {}
+        if metadata is not None:
+            details[tool] = _command_end_metadata(previous_status, details.get(tool),
+                                                   status, metadata)
+        if details:
+            self.early_ends[task_id]["metadata"] = details
         while len(self.early_ends) > _EARLY_ENDS_KEPT:
             del self.early_ends[min(self.early_ends, key=arrival)]
 
@@ -758,9 +799,18 @@ class MainFacts:
             return
         cwd = cwd if isinstance(cwd, str) else None
         outputs, unknown = command_outputs(command, cwd)
-        call = {"outputs": outputs, "unknown": unknown, "ts": ts}
-        if commands.quiet_by_design(command, cwd):
+        script = commands.read_shell_script(command, cwd)
+        if script is not None:
+            outputs = list(dict.fromkeys(outputs + commands.shell_script_outputs(script, cwd)))
+        from .pre_bash import stdin_supplied
+
+        call = {"outputs": outputs, "unknown": unknown, "ts": ts,
+                "stdin_supplied": stdin_supplied(command), "command": command}
+        if commands.quiet_by_design(command, cwd, script=script):
             call["quiet"] = True  # silence is its normal state
+        waits = commands.designed_wait(command) or commands.designed_wait(script or "")
+        if waits:
+            call["waits"] = waits
         sleeps = commands.leading_sleep_seconds(command)
         if sleeps:
             call["sleep_first"] = sleeps
@@ -956,7 +1006,20 @@ class MainFacts:
         if not isinstance(text, str):
             return
         command = _command_envelope(text)
-        if command is not None and self._command_end(*command):
+        summary = _ENVELOPE_RE["summary"].search(text)
+        exit_tag = _EXIT_CODE_TAG_RE.search(text)
+        if exit_tag is not None:
+            try:
+                exit_code = int(exit_tag.group(1).strip())
+            except ValueError:
+                exit_code = None
+        else:
+            exit_code = reader._parse_exit_code(summary.group(1) if summary else "")
+        low_memory = (command is not None and command[2] == "killed" and summary is not None
+                      and "was stopped because the system is running low on memory"
+                      in summary.group(1))
+        metadata = {"end_ts": ts, "exit_code": exit_code, "low_memory": low_memory}
+        if command is not None and self._command_end(*command, metadata):
             return  # a background command's end, in any of its envelope shapes
         if reader._parse_envelope(text) is None and not (
                 command is not None and not command[1] and len(command[0]) == 1
@@ -1108,6 +1171,20 @@ def command_outputs(command: str, cwd: str | None) -> tuple[list[str], bool]:
     return outputs, unknown
 
 
+def _command_end_metadata(previous_status: object, previous: object, status: str,
+                          metadata: dict | None) -> dict:
+    """Duplicate native facts keep the earliest end time, without retaining summary text."""
+    details = dict(metadata) if isinstance(metadata, dict) else {}
+    if isinstance(previous, dict) and previous_status == status \
+            and previous.get("exit_code") == details.get("exit_code") \
+            and previous.get("low_memory") is details.get("low_memory"):
+        original, current = previous.get("end_ts"), details.get("end_ts")
+        if isinstance(original, (int, float)) and not isinstance(original, bool):
+            details["end_ts"] = min(original, current) if isinstance(current, (int, float)) \
+                and not isinstance(current, bool) else original
+    return details
+
+
 def _command_envelope(text: str) -> tuple[list[str], str, str] | None:
     """A notice in the shapes only a background command's end takes besides the reader's
     (4.14.4): the whole text one envelope with exactly one status and at most one tool-use id,
@@ -1185,11 +1262,11 @@ def final_cause(path: Path) -> str | None:
 def missing_outputs(outputs: list[str] | None, cwd: str | None = None) -> list[str]:
     """R4: the first prompt's artifact paths that are absent right now (4.14.2), leaving out one
     inside the subagent's own working directory when that directory is gone too (0.4: a worktree
-    removed after the run; nothing there can be checked). A placeholder an older build kept names
-    no one file (a store of the same facts version is read as it is)."""
+    removed after the run; nothing there can be checked). Cached outputs use the same host-root,
+    template and folder-placeholder checks as fresh prompt paths."""
     return [
         p for p in outputs or []
-        if not is_placeholder(p) and severity.absence(p) == "absent_now"
+        if artifact_absence(p, cwd) == "absent_now"
         and not (cwd is not None and severity.working_dir_gone(p, (cwd,)))
     ]
 

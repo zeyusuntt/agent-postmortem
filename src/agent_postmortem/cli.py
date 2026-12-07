@@ -807,6 +807,10 @@ def _build_parser(tokens: list[str] | None = None) -> argparse.ArgumentParser:
     status_cmd.add_argument(
         "--json", action="store_true", help="Print machine-readable JSON instead of text."
     )
+    status_cmd.add_argument(
+        "--failed", action="store_true",
+        help="List failed, killed and stopped background commands, newest first (at most 50).",
+    )
     _add_level_flags(status_cmd)
 
     statusline_cmd = sub.add_parser(
@@ -3224,7 +3228,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if main_path is None:
         print("postmortem: no such session", file=sys.stderr)
         return 2
-    snap = status.snapshot(main_path)
+    snap = status.snapshot(main_path, failed=args.failed)
     redactor = live.session_redactor(
         main_path, [row["agent_id"] for row in snap["subagents"]], base=_redactor_for(args))
     if args.json:

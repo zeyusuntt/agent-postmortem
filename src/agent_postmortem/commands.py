@@ -1,6 +1,6 @@
 """Pure command-text classifier for Bash and Monitor calls (docs/DESIGN.md
-4.13.1, N4a). Standard library only, no subprocess, and no filesystem access
-except the stat that `is_bounded` makes of an output redirect's target.
+4.13.1, N4a). Standard library only, no subprocess. Filesystem access is limited
+to output-target stats and the bounded, read-only script probe for live calls.
 
 The transcript records a command's text, never the shell it ran in, so
 nothing here can prove a command did not write. The grammars decide one
@@ -2216,9 +2216,217 @@ def writes_only_at_its_end(command: str) -> str | None:
     return name if _holds_its_pipe(name, words[1:]) else None
 
 
-def quiet_by_design(command: str, cwd: str | None = None) -> bool:
+def quiet_by_design(command: str, cwd: str | None = None, *, script: str | None = None) -> bool:
     """A background command whose silence is its normal state: wholly
     under a real timeout (`is_bounded`) or a perl alarm, a timer, or carrying the marker `#
     postmortem: silent-wait`. An unbounded wait loop with none of them is still told once."""
-    return bool(_SILENT_WAIT_RE.search(command)) or is_timer(command) \
+    return bool(_SILENT_WAIT_RE.search(command) or (script and _SILENT_WAIT_RE.search(script))) \
+        or is_timer(command) \
         or under_its_own_alarm(command, cwd) or is_bounded(command, cwd)
+
+
+_SCRIPT_LIMIT = 256 * 1024
+_SHELL_NAMES = frozenset({"sh", "bash", "zsh"})
+_SCRIPT_OUTPUT_OPS = frozenset({">", ">>", "&>", "&>>"})
+_NONLITERAL_PATH_RE = re.compile(r"[$`*?\[]")
+_SCRIPT_ARGUMENT_REASONS = frozenset({"expansion", "glob", "brace", "tilde", "here_string",
+                                      "heredoc_expansion"})
+_BASH_SCRIPT_LONG_FLAGS = frozenset({"--noprofile", "--norc", "--posix", "--restricted",
+                                    "--verbose", "--login", "--debugger"})
+
+
+def _script_invocation_shape(command: str) -> str | None:
+    """Mask balanced substitutions to judge only the outer invocation's structure.
+
+    Script selection still uses the original words and requires a literal prefix.
+    An unclosed substitution is malformed, not an opaque argument to overlook.
+    """
+    from .pre_bash import _substitution_end
+
+    out: list[str] = []
+    i, n = 0, len(command)
+    single = double = False
+    while i < n:
+        ch = command[i]
+        if single:
+            single = ch != "'"
+        elif ch == "\\":
+            out.append(command[i:i + 2])
+            i += 2
+            continue
+        elif ch == "'" and not double:
+            single = True
+        elif ch == '"':
+            double = not double
+        elif ch == "`" or (ch == "$" and command[i + 1:i + 2] == "("):
+            # The extra newline distinguishes a closer at EOF from no closer.
+            end = _substitution_end(command + "\n", i)
+            if end > n:
+                return None
+            out.append("SUBSTITUTION")
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def read_shell_script(command: str, cwd: str | None) -> str | None:
+    """Read the one shell script invoked by this whole command, once at call parse time.
+
+    No PATH lookup or execution. Probe only a regular file of at most 256 KiB, and
+    check the opened descriptor too: O_NONBLOCK prevents a swapped-in FIFO blocking.
+    A direct .sh path or an explicit shell names a script; any other program file
+    must name sh, bash or zsh in its shebang.
+    """
+    shape_text = _script_invocation_shape(command)
+    if shape_text is None:
+        return None
+    shape = lex(shape_text)
+    if len(shape.segments) != 1 or shape.trailing_op not in (None, ";") \
+            or any(reason not in _SCRIPT_ARGUMENT_REASONS for reason in shape.reasons):
+        return None
+    original = lex(command)
+    source_words = original.segments[0].words if original.segments else ()
+    words = _without_caffeinate([word.text for word in source_words])
+    if not words:
+        return None
+    shell_name = words[0].rsplit("/", 1)[-1]
+    explicit_shell = shell_name in _SHELL_NAMES
+    if explicit_shell:
+        words = words[1:]
+        while words and words[0].startswith("-"):
+            option = words.pop(0)
+            if option == "--":
+                break
+            if shell_name == "bash" and option in _BASH_SCRIPT_LONG_FLAGS:
+                continue
+            # -c takes shell code and -s reads stdin; neither names a file. Options
+            # taking another word (-o/-O) cannot be placed by this small grammar.
+            if option.startswith("--") or any(flag in option[1:] for flag in "csoO"):
+                return None
+    if not words or _NONLITERAL_PATH_RE.search(words[0]) or words[0].startswith("~"):
+        return None
+    prefix_size = len(source_words) - len(words) + 1
+    if not all(lex(word.raw).placed for word in source_words[:prefix_size]):
+        return None  # argument expansions are fine; an expanded program, flag or script is not
+    path = words[0]
+    if not explicit_shell and "/" not in path:
+        return None  # a bare program is resolved through PATH, never relative to cwd
+    if not os.path.isabs(path):
+        if not cwd or not os.path.isabs(cwd):
+            return None
+        path = os.path.join(cwd, path)
+    try:
+        info = os.stat(path)
+        if not _stat.S_ISREG(info.st_mode) or info.st_size > _SCRIPT_LIMIT:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not _stat.S_ISREG(info.st_mode) or info.st_size > _SCRIPT_LIMIT:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read(_SCRIPT_LIMIT + 1)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > _SCRIPT_LIMIT:
+        return None
+    script = raw.decode("utf-8", "replace")
+    if not explicit_shell and not words[0].endswith(".sh"):
+        first = script.split("\n", 1)[0]
+        if not first.startswith("#!"):
+            return None
+        interpreter = [word.text for segment in lex(first[2:].strip()).segments
+                       for word in segment.words]
+        if interpreter and interpreter[0].rsplit("/", 1)[-1] == "env":
+            interpreter = interpreter[1:]
+            if interpreter[:1] == ["-S"]:
+                interpreter = interpreter[1:]
+        if not interpreter or interpreter[0].rsplit("/", 1)[-1] not in _SHELL_NAMES:
+            return None
+    return script
+
+
+def shell_script_outputs(script: str, cwd: str | None) -> list[str]:
+    """Literal stdout/stderr redirects in the script, including `exec >file`.
+
+    Any directory change makes all relative targets uncertain, even ones before
+    it. Absolute targets remain useful; substitutions and discarded output do not.
+    """
+    segments = lex(script).segments
+    moves = any(word.text in ("cd", "pushd", "popd")
+                for segment in segments for word in segment.words)
+    outputs: list[str] = []
+    for segment in segments:
+        for redirect in segment.redirects:
+            target = redirect.target
+            if redirect.op not in _SCRIPT_OUTPUT_OPS or redirect.fd not in (None, "1", "2") \
+                    or not target or _NONLITERAL_PATH_RE.search(target) \
+                    or target.startswith(("/dev/", "~")):
+                continue
+            if not os.path.isabs(target):
+                if moves or not cwd or not os.path.isabs(cwd):
+                    continue
+                target = os.path.join(cwd, target)
+            path = os.path.normpath(target)
+            if path not in outputs:
+                outputs.append(path)
+    return outputs
+
+
+def designed_wait(command: str) -> str | None:
+    """A fixed description that softens a silence notice, never suppresses it.
+
+    Recognize a while/until body that sleeps, not a mention in a quote, comment,
+    here-document or loop condition. Bare caffeinate has only known options;
+    caffeinate around a command is judged by that command instead.
+    """
+    parsed = lex(command)
+    # Each loop's kind, whether its body started, and whether that body sleeps.
+    loops: list[list[bool]] = []
+    for segment in parsed.segments:
+        words = list(segment.words)
+        if not words or words[0].quoted:
+            continue
+        first = words[0].text
+        if first in ("while", "until", "for", "select"):
+            loops.append([first in ("while", "until"), False, False])
+            continue
+        if first == "done":
+            if loops:
+                kind, _body, sleeps = loops.pop()
+                if kind and sleeps:
+                    return "a loop that sleeps"
+            continue
+        if first == "do" and loops:
+            loops[-1][1] = True
+            words = words[1:]
+        elif first in ("then", "else"):
+            words = words[1:]
+        if len(words) == 2 and words[0].text.rsplit("/", 1)[-1] in ("sleep", "gsleep") \
+                and positive_duration(words[1].text):
+            for loop in loops:
+                if loop[1]:
+                    loop[2] = True
+    if parsed.placed and len(parsed.segments) == 1:
+        words = [word.text for word in parsed.segments[0].words]
+        if words and words[0].rsplit("/", 1)[-1] == "caffeinate":
+            rest = words[1:]
+            while rest:
+                if _CAFFEINATE_FLAGS_RE.fullmatch(rest[0]):
+                    rest = rest[1:]
+                else:
+                    value_option = re.fullmatch(r"-[dimsu]*[tw]([1-9][0-9]*)?", rest[0])
+                    if value_option is None:
+                        return None
+                    if value_option.group(1):
+                        rest = rest[1:]
+                    elif len(rest) >= 2 and re.fullmatch(r"[1-9][0-9]*", rest[1]):
+                        rest = rest[2:]
+                    else:
+                        return None
+            return "caffeinate"
+    return None

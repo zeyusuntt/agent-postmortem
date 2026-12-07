@@ -4983,6 +4983,18 @@ line names no evidence location of its own: its next step is the read-only comma
 | R6 `left_changes` | a killed, stalled or failed attempt, any kind, whose ledger (4.13.1) names written paths or commits | the attempt's own ledger, counted, never listed in share | second line of `KILL` / `FAILED` |
 | R7 (not built as a wait notice) | `Stop` in a headless session while `background_tasks` lists running work | measured, not needed: on 2.1.314 a `claude -p` run whose main agent ends its turn right after launching a background subagent stays alive and receives that subagent's notification on its own (fault injection), so a sentence telling it to wait repeats native behavior (4.14.6 rule 1). Work that never ends gets no notification at all: the Stop-time deadline request (4.14.5) covers a running shell command | none (`DEADLINE` from 4.14.5) |
 
+R4 also rejects a slash tail after a closing quote, backquote or bracket, such as
+``write `RUN`/30-ledger.md``, while keeping complete quoted absolute paths. An absolute output
+must have an existing first host folder and cannot be a root-level file; container-only roots
+such as `/app` are not host obligations. A whole word of one to three capital letters in any
+folder segment (such as `tasks/TN/brief_B.md`) is checked as a glob: any existing matching file
+satisfies it, while no match leaves the original pattern missing. Filename placeholders and
+template characters still name no one file and are omitted, including in cached output lists.
+If a pattern folder cannot be listed or a candidate cannot be checked, its absence is unknown
+unless another matching file satisfies the pattern.
+An exact existing regular file satisfies the obligation before wildcard expansion or listing.
+`status --local` prints the actual missing paths in text and JSON; the default keeps them private.
+
 Not built, with the measurement that decided it: a free-text claim check on a subagent's report
 ("tests pass", "committed", "wrote X") held on hand review in at most 2 of 52 regex hits over
 1,245 subagents, and a second stall timer (healthy in-turn gaps reach 553 to 742 s at p99.9,
@@ -5115,7 +5127,7 @@ never printed.
 
 ### 4.14.4 `status`
 
-`agent-postmortem status [SESSION_ID|PATH] [--root PATH] [--json] [--local | --raw]`: one
+`agent-postmortem status [SESSION_ID|PATH] [--root PATH] [--json] [--failed] [--local | --raw]`: one
 snapshot of one session (default: the caller's), under 2 s on the reference machine with a warm
 live store, built from the same incremental reads as `watch --session` and from no full run
 load:
@@ -5133,6 +5145,7 @@ STATUS  session <sid>: <n> subagents (<r> running, <k> returned, <x> interrupted
   WORKFLOW     <run id>  <failed|killed|stopped>  -> agent-postmortem run <run id>
   WORKFLOWS    <c> completed  -> agent-postmortem status <sid> --json lists them
   COMMANDS     <n> in the background: <r> running ([the oldest ]launched <age> ago[, silent <q> | , <k> silent][, waiting on stdin | , <j> waiting on stdin]), <c> completed, <f> failed, ...; status checks only whether they still write
+               <task id>  silent <age>, launched <age> ago: <command preview>
   STALLED      idle <age>; <k> background command(s) has/have written nothing for <q>, waiting on stdin; nothing will wake this session
                -> stop it (TaskStop; --local names the task), then rerun it with </dev/null and a deadline
   STALLED      idle <age>; <k> background command(s) has/have written nothing for <q>; it may be hung or writing elsewhere, and only its end would wake this session
@@ -5161,6 +5174,12 @@ The tool's label and the short
 id, with the `claude attach` or `claude logs` that helps, are shown from `--local`; the worker's
 own words are shown at no level. `--json` adds `class` and `mine` to each listed entry, and `label`
 and `short` from `--local`.
+
+A background session whose launcher has no live process is listed even while working, with
+` (its launcher has no live process)` after its state and `launcher_missing: true` in JSON.
+The launcher link uses the same cached, bounded discovery as the per-call hook below; names,
+short ids and session ids keep the existing disclosure rules. A cached link is still checked
+after the worker's own live session file disappears; only discovery requires that file.
 
 Subagent notices (a subagent read RUNNING after the harness said it
 finished). A subagent resumed by a message ends with a notice naming only its task, no tool-use id,
@@ -5215,7 +5234,48 @@ count line, only when the session has any; it says status checks only whether th
 (below), because nothing here reads what a command did. `--json` carries `commands`: `{counts: {running,
 completed, failed, killed, stopped[, ended]}, oldest_running_seconds}`. Hook messages and the resume sentence never mention a command's end: Claude Code tells the agent each end itself (4.14.6
 rule 1); the per-call hook tells a command that stopped writing (4.14.5)
-(`tests/test_status_commands.py`).
+(`tests/test_status_commands.py`). A worker's low-memory command end is the manager-only
+exception (4.14.5): the manager gets no native copy. Only a native task-notification whose
+status is `killed` and whose summary contains the fixed words
+`was stopped because the system is running low on memory` keeps `low_memory: true` beside
+its status, original end timestamp and exit code, including early notices. Every other end
+keeps `low_memory: false`. No summary text is kept. Duplicate native end facts keep their
+earliest timestamp across entry shapes and cache restores, and a worker's own TaskStop stays
+with the command's facts across the bounded stop history and cache round trips. Main facts
+version 12 replays older cache entries to recover the reason from the original notice.
+
+Under COMMANDS, status lists running commands whose `command_state` is silent or whose
+`silent_seconds` is at least 30 min, oldest launch first, at most 10, then `... and <n> more`.
+Each indented line names the native task id, silence age, launch age and the first 60 characters
+of the command on one line. An unknown value reads `-`. Task ids stay visible at share level.
+Previews pass through the usual redactor before truncation at share level; `--local` and
+`--raw` show the original command preview, with control characters and whitespace normalized.
+The ordinary COMMANDS count row does not change. Running-command JSON keeps its existing
+fields and carries no command text.
+
+`status --failed` appends separate FAILED COMMANDS, KILLED COMMANDS and STOPPED COMMANDS
+groups after the usual output. It lists the newest 50 ended commands in total, newest end
+first within each group, with `... and <n> more` for overflow. Each indented line is
+`<task id>  <end word> <age> ago, exit <code or ->: <command preview>`.
+A killed low-memory command inserts ` (low memory)` after `ago`, giving
+`<task id>  killed <age> ago (low memory), exit <code or ->: <command preview>`.
+The preview uses the same disclosure and 60-character rule. Unknown end time, exit code or
+command text reads `-`; missing end times sort after known times. Exit 1 with a final literal
+grep pipeline stage adds ` (grep found nothing?)`, since grep returns 1 on no match.
+The command is identified with the existing shell lexer, so a quoted pipe or grep inside an
+argument does not create a stage. The marker makes no claim about the command's other stages.
+With `--json`, `failed_commands` is the same newest-first list, capped at 50, with `task_id`,
+`end`, `ended_seconds`, `exit_code`, `command`, `grep_no_match` and boolean `low_memory`;
+unknown values are null.
+`failed_commands_omitted` counts overflow. Both keys are absent without `--failed`.
+Native notices retain their end timestamp and exit code through user, queue, attachment and
+early-end paths, with the same tool-use-id matching and leftover precedence. The code comes
+from `<exit-code>` when present, otherwise from `exit code <n>` in the summary. A missing or
+invalid code stays unknown; a present tag takes precedence over a conflicting summary.
+TaskStop supplies its result time and no exit code; a later native notice replaces it.
+Every duplicate end with the same native status, exit code and low-memory flag keeps the
+earliest end time, including across store restores and copies carried by different entry
+shapes. Changed native end facts replace it; no command notice summary is retained.
 
 Silent commands and stalled sessions. A worker launched `codex exec
 ... "$(cat prompt)" > review.md 2> review.log` in the background with no stdin redirect, ended
@@ -5226,6 +5286,14 @@ ago)". The facts (main facts version 8; 6 and 7 were never released): each backg
 task output file (the launch result's "Output is being written to: <path>") and its own
 redirects of stdout or stderr (`>`, `>>`, `>|`, `&>`, `&>>`), resolved against the call's cwd,
 or against the directory of a leading `cd DIR &&` or `cd DIR;` (`live.command_outputs`). An
+entire single script invocation also reads its script once at call parse time: a `.sh` file,
+`sh`, `bash` or `zsh` with flags and a script argument, or the first program file when its
+shebang names one of those shells, resolved against the call's cwd. Only a regular file of at
+most 256 KiB is read, through a nonblocking, read-only descriptor checked again after open,
+with a bounded read; unreadable, larger and nonregular files keep the prior reading. Its
+literal `>`, `>>`, `&>`, `&>>`, `2>` and `2>>` targets, including `exec >file`, join the
+watched files. Targets containing expansions or globs and `/dev/null` do not join them; if
+the script contains a directory change, only absolute targets join them. An
 output thrown away (`/dev/null`) or named by an expansion or a glob, a relative one after any
 other `cd`, `pushd` or `popd` word (one after another segment may not run, one in a pipe runs in
 a subshell, `builtin cd` is one too), every output of a command with a subshell anywhere in a
@@ -5248,7 +5316,12 @@ Over 30 days here, `codex exec` with no stdin redirect usually finished (276 in 
 51 of 60 in the background), and 3 of the 4 background commands whose log still held the stdin
 line had finished, so the line counts only as the last one. A command whose outputs are not
 watchable, or one of whose files is gone, not a regular file or cannot be inspected now, is never
-judged silent (`silent_seconds` null); its stdin line still counts. A command wholly under a real
+judged silent (`silent_seconds` null) or waiting on stdin. The stdin rule also requires
+positive evidence that every output has stayed unchanged for 2 min. A top-level fd 0 input
+redirect, including one around a wrapper the codex parser does not recognize, or a pipe into
+the codex segment suppresses the stdin rule; redirects inside substitutions and a pipe out of
+codex do not. This `stdin_supplied` fact is stored with the launch and its shell, like `quiet`;
+existing cached launches keep their old facts without a main facts version bump. A command wholly under a real
 timeout (`commands.is_bounded`: the rule `DEADLINE` uses), a timer (`commands.is_timer`: `sleep N` by any
 path, or exactly `python3 -c 'import time; time.sleep(N)'`, N > 0), `[caffeinate -flags] perl -e 'alarm N; exec @ARGV' ...` or `'alarm shift; exec
 @ARGV' N ...`, N positive and within 2^31 and no perl option after the script, with only exact, literal steps around it (`commands.under_its_own_alarm`, which
@@ -5259,7 +5332,8 @@ that surely ran in this shell (a whole segment, not after `&&` or `||`, not pipe
 or glob an unquoted `$NAME` would expand; `+=` and `printf -v` leave the variable unknown), and
 nothing backgrounded anywhere in the command,
 in a known directory and not a FIFO. Anything else is False, a forking wrapper too: a wrong False costs one line told, which says it may be fine, and a
-wrong True silences the only alarm for a real hang), or carrying the marker `# postmortem: silent-wait` is quiet by design (following the advice would have killed
+wrong True silences the only alarm for a real hang), or carrying the marker `# postmortem: silent-wait`
+in the command or its script is quiet by design (following the advice would have killed
 a deliberate wait): only its stdin line can make it silent. The `quiet` reading is taken once, when the command is read, and stored. So a command an older build
 read keeps that build's reading while its facts version stands: the `python3 -c` timer (0.5.1) left `MAIN_FACTS_VERSION` at 10, so one already running at the upgrade may be told once as
 silent. Moving the version would make every session read its main transcript again (4.14.5, the known limit) to spare that one line. A session is **STALLED** when this read of its transcript completed without a failure and
@@ -5416,6 +5490,19 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
   the resume sentence included, and never stops a check; Stop's own claims can fail without
   holding back its notification.
 - Workflows are not read here; `watch <run>` and Stop keep them (4.14.10).
+- A live background session also checks its launcher before the fast gate can return. Its own
+  live session record's `jobId` is matched to a Bash launch result's `backgrounded · <id> · `
+  line in at most 50 regular sibling transcripts, newest first, reading only the last 256 KB
+  of each. A found link is never searched again; a miss is retried after at least 600 seconds.
+  Interactive sessions do not search. When a readable live-process inventory lacks the
+  launcher but still holds this session, one `SUPERVISOR <name> (<short>), which launched this
+  session, has no live process: it was stopped or exited, so nothing will read this session's
+  result or answer its questions. Finish the step you are on and leave the result where a
+  person will find it, or tell a person directly.` line joins the hook's additionalContext.
+  The name and short identify the launcher's own job, falling back to `session (unknown)`.
+  Discovery and told marks share the live claim lock; observing the launcher live resets the
+  mark, so a later loss is told again. The exact supervisor line has priority within the
+  400-character budget; a doctor test alert that does not fit remains armed for the next call.
 - **Silent background commands.** The
   same check tells a background command of the session that is silent or waits on stdin
   (4.14.4's rules), once per command (delivery key `cmd:<task id>:silent`, claimed with the
@@ -5435,9 +5522,20 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
   `sleep N`, `caffeinate` around it or not, says it will be silent that long, so the mark runs from the
   end of the sleep (`commands.leading_sleep_seconds`), and what comes after is judged as usual; the
   stdin rule reads its files and does not wait for that. A command already running when a build with this
-  rule is installed keeps its cached facts until it ends, since a facts version bump would read every main
-  transcript again. A command ending in such a stage is not
+  rule is installed keeps its cached facts while their facts version stands. This rule alone does not
+  invalidate them; version 11 replays older facts to recover command details (4.14.8).
+  A command ending in such a stage is not
   quiet by design: a `codex exec | tail` that waits on stdin looks the same and has no other alarm.
+  A script with watched redirects is not `end_only`. A `while` or `until` loop whose body
+  sleeps, in the command or its script, stores the fixed description `a loop that sleeps`;
+  bare `caffeinate` with options only stores `caffeinate`. A command wrapped by caffeinate
+  is judged by that command, so `caffeinate -i sleep 10` remains a quiet timer. These waits
+  do not silence the alarm or change its due time, output watchability or delivery key.
+  Unless stdin takes precedence, their line reads `COMMAND <task> (launched <age> ago) has
+  written nothing for <q>, but it is built to wait (<what>), so that may be fine. If what it
+  waits for should have happened by now, look at it before stopping it (TaskStop <task>).`
+  Only those two fixed descriptions may be printed. These facts keep the existing main
+  facts version, so commands already cached retain their earlier reading until they end.
   The line is fixed
   words, the native task id (which the agent needs for TaskStop and already holds from its
   launch result) and two ages, so it skips the redactor, which would hide `/dev/null` as a
@@ -5553,14 +5651,21 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
   exec` has no stdin redirect. ..." beside the call, never a deny or an ask: over 30 days here
   276 foreground and 51 of 60 background runs with no redirect finished, so the call runs and
   the agent, which sees the warning with its launch result, can stop and rerun it. A foreground
-  call gets nothing: the Bash tool's stdin ends at once there (276 of 276). A command with a `{ ...; }` group or a subshell is not judged: its stdin may come from the
+  codex call gets no stdin warning: the Bash tool's stdin ends at once there (276 of 276). A command with a `{ ...; }` group or a subshell is not judged: its stdin may come from the
   group, and a false warning would tell the agent to stop a run that is fine (the later checks,
   4.14.4 and item 2, still cover it). A newer plugin in front of an older CLI on PATH that has no
   `hook pre-bash` stays silent, as for every hook a release adds (4.14.11, to the
   release). Unlike every other live hook it speaks to a subagent too, since the warning is about
   the caller's own call. The
   console entry answers it without importing the CLI, and a command that does not contain
-  `codex` without importing anything past `json` (`tests/test_pre_bash.py`).
+  `codex` or `pgrep` without importing the command parser (`tests/test_pre_bash.py`).
+  The same hook warns before foreground or background `while` and `until` loops whose condition
+  runs `pgrep -f` with a literal regex matching the full original command text: pgrep can find
+  the shell running its own loop. Python `re` approximates ERE, honors exact and ignore-case
+  options, and ignores invalid regexes and nonliteral patterns. The warning quotes at most
+  60 characters of the interpreted pattern and suggests `[s]tand_in_controls.py` or waiting on
+  a pid. It uses `additionalContext`, returns 0 and never sets a permission decision; quoted
+  loop text, loop bodies, searches without `-f`, and patterns that do not match stay silent.
 - Workers a session launched: the alert must reach the manager by itself, with nothing for it to
   arm or remember. Claude Code records a background session's
   state in `~/.claude/jobs/<short id>/state.json` and tells nobody: a worker sat 8.5 h on a
@@ -5638,7 +5743,20 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
     kill, well before `working`). The
     store keeps when each crash was told (`worker_restarts`); a note within 10 minutes after it is
     that crash's, so one note is told once however often the job file changes, and a second crash
-    in those 10 minutes is told only if its `crashed` state is seen. A job
+    in those 10 minutes is told only if its `crashed` state is seen.
+    Three native meta user restart notes in the worker's own last 256 KB, within 900 seconds
+    and after launch less 5 seconds, are `restart-loop`, a trouble line replacing the crash line.
+    The count is read only for raw `crashed`, `resuming`, `running`, or an identity change from
+    one of those, including the first working look after the restart. Healthy workers add no read,
+    and permission prompts keep their own line. `worker_loops` beside `worker_restarts` keeps the
+    last count actually told, pruned to known workers and checked again under the delivery lock:
+    tell at 3, then at least twice the last told count (6, 12); an unseen line consumes no count.
+    A loop first found on the return to working keeps its restart-origin identity with a
+    working suffix until its line is told or silently recorded, so a budget retry can recheck
+    the window; after delivery, a healthy working change ends that pending read without reading.
+    While at least 3 notes remain in the window, intervening crashes and restarts are recorded
+    silently until doubling. With fewer than 3, the existing crash and note dedupe rules apply.
+    A job
     file that disappears while the last look found the worker live (`working`, `blocked`, `crashed`,
     `running`, `resuming`) is `gone`, told once when no `claude rm` or `claude stop` of this session
     named it, and read again at later checks until its line was told, when several did not fit at once; a missing jobs folder is a moved or cleared configuration and says nothing. The idle
@@ -5752,6 +5870,14 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
     build stays out. Process activity is not read: a tool blocked on a dialog and one waiting on a remote
     service both look idle, an MCP server is shared and outlives its calls, so a process cannot be tied to one
     call from outside it, and reading it would mean running `ps` from a hook.
+  - **A worker loses a background command to low memory.** The manager alone is told once per
+    command task id, aged from its original end; the worker's own TaskStop suppresses it, and
+    other killed notices or a low-memory reason on a non-killed notice add nothing. This reuses
+    saved facts from the existing STALLED read, within its one-worker, 32 MB and time limits,
+    with task dedupe under the shared delivery lock:
+    `WORKER <name> (<short>) lost a background command <age> ago: Claude Code stopped it because
+    the system ran low on memory. The worker wakes with that notice; check that it reruns or
+    reports the work: claude logs <short>`.
   - Once per change. A worker's identity is `effective state/class/digest of needs`, so a second
     prompt of one tool counts, a class change with the state word unchanged counts (the field
     night), and a touch of the file or the state word catching up does not. The live store keeps per worker the last identity told
@@ -5772,7 +5898,11 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
     `WORKER <name> (<short>) failed <age> ago: claude logs <short>`; `WORKER <name> (<short>) was
     stopped <age> ago before it finished, not by a claude stop this session ran: claude logs
     <short>`; `WORKER <name> (<short>) exited unexpectedly <age> ago. Claude Code restarts such a
-    worker by itself, and it may run its last step again: claude logs <short>`; `WORKER <name>
+    worker by itself, and it may run its last step again: claude logs <short>`;
+    `WORKER <name> (<short>) restarted <n> times in <span>: something keeps ending its process,
+    and each restart may run its last step again. Find what kills it before it repeats more work:
+    claude logs <short>` (span is the newest note's timestamp minus the oldest, using the same
+    age formatting); `WORKER <name>
     (<short>) is gone: its job was removed before it finished, not by a claude rm this session ran.
     Nothing more will come from it; relaunch it if the work is still needed`; `WORKER <name> (<short>)
     stalled: idle <age> on a background command that waits on stdin, and nothing will wake it:
@@ -5910,6 +6040,8 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
    approving a prompt is the only action that helps, and which the tool itself never runs.
 7. A worker's states are native facts, and rule 1 does not stop them: nothing native reaches the
    session that launched it. Each is told once per change, by the same claim in both channels.
+   A worker's command stopped for low memory is also told once per task id to its manager,
+   which gets no native copy. A session's own command ends remain silent in hooks.
    An addressed SendMessage failure or successful delivery to a different or old destination
    is also a fact that never reached this session. It has its own per-send key, not the worker
    state identity; message previews are excluded at every disclosure level.
@@ -5952,7 +6084,10 @@ tool-use id and start time, and native end, and the newest 100 notices no launch
 per tool-use id, 4.14.4; version 4 had an earlier shape of both, on unreleased builds only;
 version 10 (0.5) also keeps each background command's output files and quiet mark, the session's
 last turn end, last activity and armed wakes, the workers it launched, its Monitors' task ids and
-when this tool last ran, 6 to 9 being unreleased shapes on the way there),
+when this tool last ran, 6 to 9 being unreleased shapes on the way there); version 11 also keeps
+background command text, native end timestamp and exit code, replaying version 10 entries
+that may lack these fields; version 12 adds the low-memory flag and durable self-stop fact,
+replaying older entries, and deduplicates command end times without keeping summary text,
 and for a subagent transcript a bounded read (4.14.5) left unread,
 `deferred`, the time it was first left; a subagent entry also keeps its Agent and Task launch
 ids and their synchronous results (4.14.3, nested children) and a `sub_facts_version`,
@@ -5962,9 +6097,25 @@ taken under (`baseline_rule`, 4.14.5), the hint flag, the watch pid; `worker_sen
 keeps `sessionId`, `inode`, `offset`, bounded-read end, launch time, sanitized name, unmatched
 send metadata and unshown fixed-word notices; `worker_send_pending` keeps read rotation, and
 `worker_send_addresses` the newest 16 observed manager addresses. These fields are read and
-written under the delivery claim lock, like `worker_restarts`. Message text and raw targets
+written under the delivery claim lock, like `worker_restarts`, `worker_loops` and
+`worker_commands` (the per-worker task ids already told or silently recorded for low memory).
+Message text and raw targets
 are never stored in send metadata. Entries older than 7 days are pruned on write. Like `state.json`
 it may hold raw locators and is never printed.
+
+Version 11 keeps background command text, native end timestamp and exit code, including a
+per-tool `metadata` map alongside early notices' existing `ends` string map. The existing
+facts-version invalidation replays older entries from byte 0, even when their transcript has
+not changed, so version 10 commands recover these fields from their original records. Missing
+values in the transcript stay unknown. Version 12 adds `low_memory` to the same command end
+metadata and stores an own TaskStop as `self_stopped` on its command or early notice. End
+metadata retains the earliest time for duplicate fixed facts without storing summary text.
+All of this remains internal store data; previews are
+disclosed only by the status renderers under the rules above.
+
+The worker session's `launcher` record keeps the launcher session id, sanitized own job name,
+own short id when known, last unsuccessful search time and whether the current loss was told.
+These fields are updated under the same delivery claim lock.
 
 **The worker events log (field test 2026-11-18: "history cannot show blocked or stopped
 workers"; built on the manager's decision of that day).** The live store keeps a worker's last
@@ -8489,7 +8640,7 @@ later events go positional).
 
 ### 8.1 Package
 
-`pyproject.toml`: name `agent-postmortem`, version `0.6.0`, console scripts
+`pyproject.toml`: name `agent-postmortem`, version `0.6.1`, console scripts
 `agent-postmortem` and `postmortem`, `requires-python >= 3.11`, no runtime
 dependencies, `[project.optional-dependencies].dev = ["pytest>=8",
 "ruff>=0.6"]`, classifiers, URLs (Homepage, Issues, Changelog). The wheel
@@ -8504,7 +8655,7 @@ checkout also ships `agent_postmortem/_build_info.json` (`branch`, short `commit
 printed, for a wheel built from the sdist (the release workflow's `uv build`, where there is no
 git), from the commit tagged `v<version>`, or for an editable install; a malformed stamp is
 ignored. The package version, the plugin manifest and `hook capabilities` stay the plain
-release version (`0.6.0`): run.sh compares `hook
+release version (`0.6.1`): run.sh compares `hook
 capabilities` with the manifest of the INSTALLED plugin copy and reinstalls a bundled CLI that
 differs (4.14.11), so a version that moved ahead of the cached manifest would have the bundled
 CLI replaced by the release from PyPI. `tests/test_build_identity.py`.

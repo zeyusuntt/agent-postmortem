@@ -208,7 +208,8 @@ class _Watch:
                          or not workers.job_gone(
                              workers.job_file(self.follower.jobs_root, w["short"]))]
         told = self.hooks_cli._told_workers(record)
-        lines, quiet = workers.due(told, self.observed, self.hooks_cli._finishes(record))
+        lines, quiet = workers.due(told, self.observed, self.hooks_cli._finishes(record),
+                                   record.get("worker_loops"), record.get("worker_commands"))
         # an ordinary finish wakes at most once per worker since its last trouble; a later one
         # waits for the session's next call, so a worker on a cron cannot wake it every hour
         lines = [w for w in lines if not w.get("finishes")]
@@ -295,7 +296,8 @@ class _Watch:
                 keys.extend(n["key"] for n in sends)
             # decided again inside the lock: the per-call hook may have told it since the poll
             due, silent = workers.due(self.hooks_cli._told_workers(record), self.observed,
-                                      self.hooks_cli._finishes(record))
+                                      self.hooks_cli._finishes(record), record.get("worker_loops"),
+                                      record.get("worker_commands"))
             lines.extend(w for w in due if not w.get("finishes") and _worth_a_wake(w))
             quiet.update(silent)
 

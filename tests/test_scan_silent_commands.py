@@ -206,3 +206,11 @@ def test_an_oversized_cold_transcript_is_not_probed_for_a_fork(tmp_path, monkeyp
     monkeypatch.setattr(status, "_SCAN_READ_BYTES", s.main.stat().st_size - 1)
     monkeypatch.setattr(reader, "_fork_scan", probed)
     assert status.silent_commands({"s": s.main}, NOW.timestamp()) == {}
+
+
+def test_live_now_uses_progress_written_inside_the_script(tmp_path, monkeypatch, capsys):
+    s = _live_session(tmp_path, "./work.sh")
+    s.file("work.sh", "#!/bin/bash\nrun-work >> progress.log 2>&1\necho done\n")
+    s.file("progress.log", "step 7\n", at=NOW - timedelta(minutes=1))
+    _code, out = _scan(tmp_path, monkeypatch, capsys, NOW)
+    assert "silent" not in out

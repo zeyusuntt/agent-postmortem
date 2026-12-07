@@ -115,6 +115,8 @@ def _matched_sink(call: ast.Call) -> str | None:
         return f"{base}.{attr}" if base else attr
     if base == "os" and attr in ("replace", "rename", "system", "popen"):
         return f"os.{attr}"
+    if base == "os" and attr == "fdopen":
+        return "os.fdopen"
     if base == "os" and (attr.startswith("exec") or attr.startswith("spawn")):
         return f"os.{attr}"
     if base == "shutil":
@@ -164,8 +166,29 @@ def _write_and_exec_sink_calls() -> list[tuple[str, int, str, ast.Call]]:
 # is_on_the_explicit_allowlist below; any key here the sweep no longer finds
 # fails it too.
 _ALLOWED_SINK_CALLS = {
+    ("commands.py", 2324, "os.open"):
+        "read_shell_script: O_RDONLY|O_NONBLOCK open of one invoked script, checked as a "
+        "regular file before and after open, at most 256 KiB, never written (DESIGN.md 4.14.4)",
+    ("commands.py", 2329, "os.fdopen"):
+        "read_shell_script: read at most 256 KiB plus one byte from the checked descriptor, "
+        "mode 'rb', never written (DESIGN.md 4.14.4)",
+    ("state.py", 247, "os.fdopen"):
+        "_backup_writer: write the state store's own exclusive backup descriptor, never an "
+        "inspected file (DESIGN.md 7.5)",
+    ("state.py", 495, "os.fdopen"):
+        "_write_state: write the state store's own temporary descriptor before atomic rename "
+        "(DESIGN.md 7.5)",
+    ("state.py", 844, "os.fdopen"):
+        "_write_cache: write the live store's or scan cache's own temporary descriptor before "
+        "atomic rename (DESIGN.md 4.14.8, 4.14.9)",
     ("hooks_cli.py", 278, "path.open"):
         "_iter_json_lines: read a unit's own journal/transcript line by line, mode 'r'",
+    ("hooks_cli.py", 2276, "os.open"):
+        "_worker_stopped_commands: O_RDONLY|O_NONBLOCK read of a worker's own regular "
+        "transcript, bounded to 32 MB and the hook deadline, never written (DESIGN.md 4.14.5)",
+    ("hooks_cli.py", 2282, "os.fdopen"):
+        "_worker_stopped_commands: read the checked descriptor in mode 'rb', at most 4 MB per "
+        "line, decode only matching TaskStop candidate lines, never written (DESIGN.md 4.14.5)",
     ("observe.py", 277, "subprocess.run"):
         "observe.py's one documented git invocation point (docs/DESIGN.md 4.9 rule 4): "
         "git_path is always the shutil.which('git') result below, argv is always one of "
@@ -281,14 +304,14 @@ _ALLOWED_SINK_CALLS = {
     ("stalls.py", 63, "<expr>.open"):
         "_last_line: read the last 1 KB of a background command's output file for codex's "
         "stdin line, mode 'rb', never written (docs/DESIGN.md 4.14.4)",
-    ("live.py", 1519, "path.open"):
+    ("live.py", 1596, "path.open"):
         "SessionFollower._nested_link: read a nested child's .meta.json (at most 64 KB) for its "
         "launcher and launch id, mode 'rb', never written (docs/DESIGN.md 4.14.3)",
-    ("cli.py", 3254, "os.open"):
+    ("cli.py", 3258, "os.open"):
         "_silence_closed_stdout: open the null device write-only and duplicate it onto stdout's "
         "descriptor after watch's reader closed the pipe, so the exit flush has somewhere to go; "
         "writes nothing else (docs/DESIGN.md 4.12)",
-    ("cli.py", 1987, "path.open"):
+    ("cli.py", 1991, "path.open"):
         "_has_a_timestamp: read a run file's first 64 KB for a timestamp before the --since "
         "pre-filter skips it, mode 'rb', never written (docs/DESIGN.md 4.14.9)",
     ("doctor.py", 138, "shutil.which"):
@@ -313,13 +336,18 @@ _ALLOWED_SINK_CALLS = {
     ("stalls.py", 79, "<expr>.open"):
         "_tail_lines: read the last 256 KB of a background session's transcript for open_tool_call "
         "and newest_mcp_call, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("workers.py", 224, "<expr>.open"):
-        "restarted_since: read the last 256 KB of a worker's own transcript for Claude Code's "
-        "restart note, a regular file only, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("workers.py", 336, "<expr>.open"):
+    ("launcher.py", 40, "path.open"):
+        "_launched: read only the last 256 KB of at most 50 regular sibling transcripts, newest "
+        "first, for a background session's launcher; mode 'rb', never written "
+        "(docs/DESIGN.md 4.14.5)",
+    ("workers.py", 246, "<expr>.open"):
+        "_transcript_tail: shared by restart and low-memory notice checks, read the last 256 KB "
+        "of a worker's own regular transcript file, mode 'rb', never written "
+        "(docs/DESIGN.md 4.14.5)",
+    ("workers.py", 393, "<expr>.open"):
         "read_job: read a background session's job file, at most 1 MB, mode 'rb', never written "
         "(docs/DESIGN.md 4.14.5)",
-    ("worker_sends.py", 266, "<expr>.open"):
+    ("worker_sends.py", 280, "<expr>.open"):
         "_read: read at most 4 MB of appended bytes in a launched worker's own main transcript, "
         "regular files only, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
     ("watcher.py", 71, "<expr>.open"):
@@ -365,13 +393,20 @@ def test_no_write_sink_call_outside_state_py_writes_anywhere():
         if module == "state.py":
             continue
         if sink == "os.open":
-            # cli.py's closed-stdout redirect (docs/DESIGN.md 4.12) is the one os.open outside
-            # state.py, and it may only open the null device; _path_open_mode would read its
-            # flag argument as the default mode "r" and pass any path
+            if module in ("commands.py", "hooks_cli.py"):
+                assert (module, line, sink) in _ALLOWED_SINK_CALLS
+                assert ast.unparse(node.args[1]) == "os.O_RDONLY | os.O_NONBLOCK"
+                continue  # bounded script and worker-stop reads, pinned to read-only flags
+            # cli.py's closed-stdout redirect (docs/DESIGN.md 4.12) may only open the null
+            # device; _path_open_mode would misread its flags as the default mode "r".
             target = node.args[0] if node.args else None
             assert (isinstance(target, ast.Attribute) and target.attr == "devnull"
                     and isinstance(target.value, ast.Name) and target.value.id == "os"), (
                 f"{module}:{line} os.open of something other than os.devnull")
+        elif sink == "os.fdopen":
+            assert module in ("commands.py", "hooks_cli.py")
+            assert (module, line, sink) in _ALLOWED_SINK_CALLS
+            assert isinstance(node.args[1], ast.Constant) and node.args[1].value == "rb"
         elif sink.endswith(".open"):
             mode = _path_open_mode(node)
             assert set(mode) <= set("rb"), f"{module}:{line} opens in a writing mode: {mode!r}"
