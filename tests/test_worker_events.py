@@ -213,6 +213,34 @@ def test_status_counts_a_block_that_began_before_the_day(tmp_path, monkeypatch, 
     assert any(line.startswith("  HISTORY") and "blocked 47h" in line for line in out.splitlines()), out
 
 
+def test_status_shows_the_unclosed_trouble_of_a_removed_job_under_history(tmp_path, capsys):
+    now = time.time()
+    m = Manager(tmp_path)  # no job file: the job was removed before its ending was recorded
+    events.append([{"t": now - 600, "since": now - 600, "launcher": m.main.stem, "short": SHORT,
+                    "session": WORKER_SID, "state": "blocked", "class": "question",
+                    "label": None}], now=now)
+    write_jsonl(m.main, [user(None, datetime.now(timezone.utc), "start")])
+    assert main(["status", str(m.main), "--local"]) == 0
+    out = capsys.readouterr().out
+    assert any(line.startswith("  HISTORY") and SHORT in line and "blocked" in line
+               for line in out.splitlines()), out
+
+
+def test_status_does_not_repeat_under_history_a_trouble_background_lists(tmp_path, capsys):
+    now = time.time()
+    m = Manager(tmp_path)
+    m.launched()
+    m.job(state="blocked", needs=PERMISSION, mtime_ago=900)
+    _worker_transcript(m)
+    events.append([{"t": now - 900, "since": now - 900, "launcher": m.main.stem, "short": SHORT,
+                    "session": WORKER_SID, "state": "blocked", "class": "permission",
+                    "label": None}], now=now)
+    assert main(["status", str(m.main), "--local"]) == 0
+    out = capsys.readouterr().out
+    assert "BACKGROUND" in out and "BLOCKED" in out, out
+    assert "HISTORY" not in out, out
+
+
 def test_status_drops_a_terminal_event_older_than_the_day(tmp_path, monkeypatch, capsys):
     now = time.time()
     m = Manager(tmp_path)

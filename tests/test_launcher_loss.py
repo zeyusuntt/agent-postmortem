@@ -14,7 +14,17 @@ from pathlib import Path
 import pytest
 from live_helpers import FAKE_UUID, tool_result, tool_use, user, write_jsonl
 
-from agent_postmortem import doctor, hook_gate, hooks_cli, launcher, live, stalls, state, status
+from agent_postmortem import (
+    doctor,
+    hook_gate,
+    hooks_cli,
+    launcher,
+    live,
+    stalls,
+    state,
+    status,
+    workers,
+)
 from agent_postmortem.disclosure import DisclosureContext
 from agent_postmortem.redact import Redactor
 
@@ -385,6 +395,7 @@ def test_hook_reads_each_session_file_once_including_worker_stall_path(
             "sessionId": "mini-session", "pid": os.getpid(), "kind": "bg", "jobId": mini,
         }))
     original = Path.read_text
+    original_bytes = workers.read_regular_bytes
     original_stall = status._job_stall
     reads, stall_reads = {}, []
 
@@ -393,11 +404,18 @@ def test_hook_reads_each_session_file_once_including_worker_stall_path(
             reads[path] = reads.get(path, 0) + 1
         return original(path, *args, **kwargs)
 
+    def counted_bytes(path, *args, **kwargs):
+        # session files are read through the non-blocking helper since 0.6.3
+        if Path(path).parent == bg.sessions:
+            reads[Path(path)] = reads.get(Path(path), 0) + 1
+        return original_bytes(path, *args, **kwargs)
+
     def stalled(*args, **kwargs):
         stall_reads.append(args[0])
         return original_stall(*args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", counted)
+    monkeypatch.setattr(workers, "read_regular_bytes", counted_bytes)
     monkeypatch.setattr(status, "_job_stall", stalled)
     assert bg.hook(monkeypatch, capsys) == ""
     assert reads == {path: 1 for path in bg.sessions.iterdir()}
@@ -560,15 +578,17 @@ def test_discovery_bounds_regular_files_newest_50_and_last_256kb(tmp_path, monke
     fifo = bg.parent.with_name("pipe.jsonl")
     os.mkfifo(fifo)
     bg.parent.with_name("alias.jsonl").symlink_to(bg.parent)
-    original = Path.open
+    original = os.open
     reads = []
 
     def counted(path, *args, **kwargs):
-        if path.parent == bg.main.parent and path != bg.main:
-            reads.append(path)
+        # the launcher check reads through workers._open_regular, which opens with os.open
+        target = Path(os.fspath(path))
+        if target.parent == bg.main.parent and target != bg.main:
+            reads.append(target)
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", counted)
+    monkeypatch.setattr(os, "open", counted)
     assert bg.hook(monkeypatch, capsys) == ""
     assert len(reads) == 50 and bg.parent not in reads and fifo not in reads
     # With the newest match beyond its 256 KB tail, no whole-file fallback may find it.

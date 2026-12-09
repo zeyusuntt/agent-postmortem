@@ -166,10 +166,10 @@ def _write_and_exec_sink_calls() -> list[tuple[str, int, str, ast.Call]]:
 # is_on_the_explicit_allowlist below; any key here the sweep no longer finds
 # fails it too.
 _ALLOWED_SINK_CALLS = {
-    ("commands.py", 2324, "os.open"):
+    ("commands.py", 2481, "os.open"):
         "read_shell_script: O_RDONLY|O_NONBLOCK open of one invoked script, checked as a "
         "regular file before and after open, at most 256 KiB, never written (DESIGN.md 4.14.4)",
-    ("commands.py", 2329, "os.fdopen"):
+    ("commands.py", 2486, "os.fdopen"):
         "read_shell_script: read at most 256 KiB plus one byte from the checked descriptor, "
         "mode 'rb', never written (DESIGN.md 4.14.4)",
     ("state.py", 247, "os.fdopen"):
@@ -298,13 +298,7 @@ _ALLOWED_SINK_CALLS = {
         "write_private_bytes: the transcript cache's own atomic rename of its temp file over one "
         "run's file, both relative to the verified cache directory descriptor "
         "(docs/DESIGN.md 4.14.9 item 4)",
-    ("live.py", 119, "self.path.open"):
-        "Tail.read: read appended transcript bytes from the last offset, mode 'rb', never "
-        "written (docs/DESIGN.md 4.14.3)",
-    ("stalls.py", 63, "<expr>.open"):
-        "_last_line: read the last 1 KB of a background command's output file for codex's "
-        "stdin line, mode 'rb', never written (docs/DESIGN.md 4.14.4)",
-    ("live.py", 1596, "path.open"):
+    ("live.py", 1600, "path.open"):
         "SessionFollower._nested_link: read a nested child's .meta.json (at most 64 KB) for its "
         "launcher and launch id, mode 'rb', never written (docs/DESIGN.md 4.14.3)",
     ("cli.py", 3258, "os.open"):
@@ -317,10 +311,10 @@ _ALLOWED_SINK_CALLS = {
     ("doctor.py", 138, "shutil.which"):
         "_hook_cli_found: look on PATH for the CLI the plugin's hooks would run (docs/DESIGN.md "
         "4.14.12), by name only; a read-only PATH lookup, runs nothing, writes nothing",
-    ("doctor.py", 434, "shutil.which"):
+    ("doctor.py", 439, "shutil.which"):
         "_claude_path: find the claude executable for doctor's one comparison (docs/DESIGN.md "
         "4.14.12); a read-only PATH lookup, writes nothing",
-    ("doctor.py", 506, "subprocess.run"):
+    ("doctor.py", 511, "subprocess.run"):
         "_check_native: `claude agents --json --all`, one fixed argv, never a shell, stdin closed, "
         "under a timeout, only from `doctor`, never from a hook; on a config it has run with "
         "before it left the config's files unchanged (docs/DESIGN.md 4.14.12)",
@@ -333,32 +327,14 @@ _ALLOWED_SINK_CALLS = {
     ("doctor.py", 338, "main_path.open"):
         "_first_timestamp: read a transcript's first 256 KB for when the session started, mode "
         "'rb', never written (docs/DESIGN.md 4.14.12)",
-    ("stalls.py", 79, "<expr>.open"):
-        "_tail_lines: read the last 256 KB of a background session's transcript for open_tool_call "
-        "and newest_mcp_call, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("launcher.py", 40, "path.open"):
-        "_launched: read only the last 256 KB of at most 50 regular sibling transcripts, newest "
-        "first, for a background session's launcher; mode 'rb', never written "
+    ("workers.py", 394, "os.open"):
+        "_open_regular: O_RDONLY|O_NONBLOCK open of a session record, a job file, a transcript or a "
+        "command output file, fstat-checked as a regular file before any read through "
+        "read_regular_bytes or read_regular_range; reads only, never written "
         "(docs/DESIGN.md 4.14.5)",
-    ("workers.py", 246, "<expr>.open"):
-        "_transcript_tail: shared by restart and low-memory notice checks, read the last 256 KB "
-        "of a worker's own regular transcript file, mode 'rb', never written "
-        "(docs/DESIGN.md 4.14.5)",
-    ("workers.py", 393, "<expr>.open"):
-        "read_job: read a background session's job file, at most 1 MB, mode 'rb', never written "
-        "(docs/DESIGN.md 4.14.5)",
-    ("worker_sends.py", 280, "<expr>.open"):
-        "_read: read at most 4 MB of appended bytes in a launched worker's own main transcript, "
-        "regular files only, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("watcher.py", 71, "<expr>.open"):
-        "_version_ok: read the main transcript's last 64 KB for the Claude Code version, mode "
-        "'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("watcher.py", 159, "self.main_path.open"):
-        "active_again: read the main transcript's bytes appended since the watcher's last look, "
-        "mode 'rb', never written (docs/DESIGN.md 4.14.5)",
-    ("hook_gate.py", 105, "<expr>.open"):
-        "_read_range: read the main transcript's bytes appended since the gate's offset (or its "
-        "last 64 KB) to look for a mark, mode 'rb', never written (docs/DESIGN.md 4.14.5)",
+    ("workers.py", 455, "os.open"):
+        "iter_regular_lines: the same O_RDONLY|O_NONBLOCK, fstat-checked read of a transcript for "
+        "the sender of a kill; reads only, never written (docs/DESIGN.md 4.14.5)",
     ("watch.py", 196, "path.open"):
         "_read_new_journal_lines: read appended journal bytes, mode 'rb', never written",
     ("reader.py", 3911, "self.path.open"):
@@ -399,6 +375,10 @@ def test_no_write_sink_call_outside_state_py_writes_anywhere():
                 continue  # bounded script and worker-stop reads, pinned to read-only flags
             # cli.py's closed-stdout redirect (docs/DESIGN.md 4.12) may only open the null
             # device; _path_open_mode would misread its flags as the default mode "r".
+            if module == "workers.py" and len(node.args) == 2 \
+                    and ast.unparse(node.args[1]) == "os.O_RDONLY | os.O_NONBLOCK":
+                assert (module, line, sink) in _ALLOWED_SINK_CALLS
+                continue  # _open_regular, iter_regular_lines: read-only, non-blocking, no create
             target = node.args[0] if node.args else None
             assert (isinstance(target, ast.Attribute) and target.attr == "devnull"
                     and isinstance(target.value, ast.Name) and target.value.id == "os"), (

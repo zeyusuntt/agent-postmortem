@@ -5,6 +5,54 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3]
+
+0.6.3 names the likely sender when a background command is killed from outside, and stops the
+silence alarm on `caffeinate -t` timers and `ssh -N` tunnels. Refresh the plugin to get it:
+`claude plugin marketplace update agent-postmortem`, then
+`claude plugin update agent-postmortem@agent-postmortem`.
+
+### Added
+
+- `status --failed` says when a background command was ended by an outside signal (exit 143 or 137
+  that the session, the low-memory stop and the Bash timeout do not explain), and names the likely
+  sender: a `pkill` or `killall` that some session on this machine ran in the two minutes before,
+  whose pattern matches the command. Plain `status` counts such commands on its COMMANDS line.
+  A command ended by its own `timeout` deadline (exit 137 with a KILL signal or a kill-after, or 143
+  with `--preserve-status`, after running as long as the timeout) is said so, and is not treated as
+  an outside signal.
+- In a session that is itself a background worker, `status` names the oldest blocked session it
+  leaves out, on the BACKGROUND line, so the worker can tell whether it is the blocked one.
+
+### Fixed
+
+- A FIFO swapped in for a session record, job file, transcript or command output file between the
+  check and the open can no longer hold a read for ever, in the readers of `stalls`, `workers`,
+  `worker_sends`, `status`, `live`, the sender search, the per-call hook's gate (`hook_gate`) and the
+  launcher check (`launcher`): they open the file without blocking through the helpers in
+  `workers.py` and check it on the open file. Reads with a length (`read_regular_range`) and
+  `read_regular_bytes` are bounded; `Tail.read` and `iter_regular_lines` do not block either but read
+  to the end of the file (the sender search first skips any transcript over 64 MB). The
+  Stop hooks' reads of the main transcript in `watcher.py` (the version read of `check` and
+  `stop-watch`'s read of what was appended) are non-blocking too. `doctor.py` (a command a person
+  runs), the nested `.meta.json` read, `watch` and the run reader still open their files the plain
+  way.
+- `status` shows under HISTORY the trouble of a background worker whose job was removed before the
+  trouble was closed. Before, neither BACKGROUND nor HISTORY showed it.
+- A sessions folder that cannot be listed is no longer read as one with no live session: the
+  internal list of live sessions now says it cannot tell, as the live-session check already did,
+  and `doctor` says so on its "this session" line.
+
+### Changed
+
+- `timeout -s 9 N cmd` counts as bounded, like `timeout -s KILL N cmd`: the Stop-time deadline request
+  no longer asks about it and `status` does not tell it as silent. Other numeric signals are still not
+  read, so `timeout -s 15 N cmd` is asked about as before.
+- A background `caffeinate -t N` with no command is a timer, like `sleep N`: it is not told as silent.
+  A bare `caffeinate`, which never ends on its own, still gets its one softer notice.
+- A background `ssh -N` or `autossh -N` tunnel is quiet by design: it writes nothing while it forwards,
+  and Claude Code reports it if it ends.
+
 ## [0.6.2]
 
 The v0.6.1 tag was pushed, but its release build stopped at the test step, so 0.6.1 was never

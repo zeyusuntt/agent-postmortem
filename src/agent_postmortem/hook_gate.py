@@ -101,12 +101,11 @@ def _write_gate(path: Path, data: dict, *, new: bool = False) -> None:
 
 
 def _read_range(main_path: str, start: int, end: int) -> bytes | None:
-    try:
-        with Path(main_path).open("rb") as handle:
-            handle.seek(start)
-            return handle.read(end - start)
+    try:  # a hook never blocks: a FIFO swapped in for the transcript is refused after the open
+        read = workers.read_regular_range(main_path, start, end - start)
     except OSError:
         return None
+    return read[0] if read is not None else None
 
 
 def _main_delta(main_path: str, gate: dict | None) -> tuple[bool, dict]:

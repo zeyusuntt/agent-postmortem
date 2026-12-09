@@ -14,6 +14,7 @@ import os
 import re
 import stat as _stat
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 
 @dataclass(frozen=True)
@@ -1750,7 +1751,7 @@ def _ends_by_signal(signal_name: str | None, kill_after: str | None) -> bool:
     if signal_name is None:
         return True  # TERM
     name = signal_name.upper().removeprefix("SIG")
-    return not name.isdigit() and name not in _NONTERMINATING
+    return name == "9" or (not name.isdigit() and name not in _NONTERMINATING)
 
 
 _TIMEOUT_FLAGS = ("--foreground", "--preserve-status", "--verbose")
@@ -1850,6 +1851,85 @@ def is_bounded(command: str, cwd: str | None = None) -> bool:
             kill_after = value
     return i + 1 < len(words) and positive_duration(words[i]) \
         and _ends_by_signal(signal_name, kill_after)
+
+
+class TimeoutTerms(NamedTuple):
+    """What a `timeout` command line says about how it ends its child."""
+    seconds: float  # the duration
+    kills: bool  # a KILL signal (`-s KILL`, `-s 9`) or a kill-after: the child can end by SIGKILL
+    kill_after: bool
+    preserve_status: bool
+    term: bool  # the signal is TERM (the default)
+    kill_signal: bool  # the signal itself is KILL (`-s KILL`, `-s 9`)
+
+
+def timeout_terms(command: str) -> TimeoutTerms | None:
+    """The terms of the `timeout`/`gtimeout` in a command's segments, past assignments and
+    `nohup`/`caffeinate`-style wrappers with their options; None when there is not exactly one,
+    or when an option or the duration is not one this reads (the caller then assumes nothing)."""
+    from .sender import _WRAPPER_VALUES, _skip_options  # no import at module level: it imports this
+
+    found = []
+    for segment in lex(command).segments:
+        words = [word.text for word in segment.words]
+        i = 0
+        while i < len(words):
+            base = os.path.basename(words[i])
+            if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[i]):
+                i += 1
+            elif base in _WRAPPER_VALUES and base != "timeout":
+                i = _skip_options(words, i + 1, base)
+            else:
+                break
+        if i < len(words) and os.path.basename(words[i]) in ("timeout", "gtimeout"):
+            found.append((words, i + 1))
+    if len(found) != 1:
+        return None
+    words, i = found[0]
+    signal_name = kill_after = None
+    preserve = False
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        option = words[i]
+        i += 1
+        if option == "--":
+            break
+        if option.startswith("--"):
+            name, eq, value = option.partition("=")
+            takes = "signal" if _long_option(name, "--signal") else (
+                "kill" if _long_option(name, "--kill-after") else None)
+            if takes is None:
+                if not eq and _long_option(name, "--preserve-status"):
+                    preserve = True
+                    continue
+                if not eq and any(_long_option(name, flag) for flag in _TIMEOUT_FLAGS):
+                    continue
+                return None
+            if not eq:
+                value = words[i] if i < len(words) else ""
+                i += 1
+        else:
+            letter, value = option[1:2], option[2:]
+            if letter == "v" and not value:
+                continue
+            if letter not in ("s", "k"):
+                return None
+            takes = "signal" if letter == "s" else "kill"
+            if not value:
+                value = words[i] if i < len(words) else ""
+                i += 1
+        if takes == "signal":
+            signal_name = value
+        else:
+            kill_after = value
+    match = _DURATION_RE.fullmatch(words[i]) if i < len(words) else None
+    if match is None or (kill_after is not None and _DURATION_RE.fullmatch(kill_after) is None):
+        return None
+    seconds = float(match.group(1)) * _DURATION_UNITS[match.group(2)]
+    name = signal_name.upper().removeprefix("SIG") if signal_name is not None else "TERM"
+    return TimeoutTerms(seconds, name in ("KILL", "9") or bool(
+        kill_after is not None and positive_duration(kill_after)),
+        kill_after is not None and positive_duration(kill_after), preserve,
+        name in ("TERM", "15"), name in ("KILL", "9"))
 
 
 _SILENT_WAIT_RE = re.compile(r"(?:^|\s)#\s*postmortem:\s*silent-wait\b", re.M)
@@ -2104,6 +2184,34 @@ def _without_caffeinate(words: list[str]) -> list[str]:
     return words
 
 
+_CAFFEINATE_TIMER_RE = re.compile(r"-[dimsu]*t([0-9]+)?")
+
+
+def _caffeinate_timer_seconds(words: list[str]) -> int | None:
+    """`caffeinate [-dimsu] -t N` with no command and no `-w` ends on its own after N seconds, as
+    `sleep N` does. A bare `caffeinate` never ends, and one with a command is judged by that."""
+    if not words or words[0].rsplit("/", 1)[-1] != "caffeinate":
+        return None
+    rest = words[1:]
+    seconds = None
+    while rest:
+        word = rest[0]
+        if _CAFFEINATE_FLAGS_RE.fullmatch(word):
+            rest = rest[1:]
+            continue
+        match = _CAFFEINATE_TIMER_RE.fullmatch(word)
+        if match is None:
+            return None
+        if match.group(1):
+            value, rest = match.group(1), rest[1:]
+        elif len(rest) >= 2 and re.fullmatch(r"[0-9]+", rest[1]):
+            value, rest = rest[1], rest[2:]
+        else:
+            return None
+        seconds = int(value)
+    return seconds if seconds else None
+
+
 def leading_sleep_seconds(command: str) -> float | None:
     """How long a command sleeps before anything else, when it starts with one plain `sleep N`: for
     that long its silence is what it says it will do. What comes after is judged as usual."""
@@ -2113,7 +2221,11 @@ def leading_sleep_seconds(command: str) -> float | None:
     first = lexed.segments[0]
     if first.redirects or first.sep_after not in (None, ";", "\n", "&&"):
         return None
-    words = _without_caffeinate([word.text for word in first.words])
+    words = [word.text for word in first.words]
+    timer = _caffeinate_timer_seconds(words)
+    if timer:
+        return float(timer)
+    words = _without_caffeinate(words)
     if len(words) != 2 or words[0].rsplit("/", 1)[-1] not in ("sleep", "gsleep"):
         return None
     match = _DURATION_RE.fullmatch(words[1])
@@ -2124,6 +2236,8 @@ def leading_sleep_seconds(command: str) -> float | None:
 def _only_waits(words: list[str]) -> bool:
     """`sleep N` by any path, or exactly `python3 -c 'import time; time.sleep(N)'`
     (an agent refused a foreground `sleep` wrote its timer this way). N > 0."""
+    if _caffeinate_timer_seconds(words):
+        return True
     words = _without_caffeinate(words)
     name = words[0].rsplit("/", 1)[-1] if words else ""
     if name in ("sleep", "gsleep"):
@@ -2216,12 +2330,55 @@ def writes_only_at_its_end(command: str) -> str | None:
     return name if _holds_its_pipe(name, words[1:]) else None
 
 
+_SSH_VALUE_OPTIONS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
+
+
+def is_ssh_tunnel(command: str) -> bool:
+    """A command that is one `ssh -N` or `autossh -N` (any path, after `nohup` or `caffeinate`
+    flags at most): with -N it runs no remote command and writes nothing while it forwards, and
+    when the tunnel dies the command ends, which Claude Code reports. Options are read as ssh
+    reads them, up to the destination: `-fN` clusters, and an option's value is never a flag
+    (`-o N`, `-LN`). Anything after the destination is ssh's remote command. -N decides."""
+    lexed = lex(command)
+    if set(lexed.reasons) - {"first_word"} or len(lexed.segments) != 1 \
+            or lexed.trailing_op not in (None, ";", "&"):
+        return False  # a first word `nohup` is read below, any other opaque one is no ssh
+    words = [word.text for word in lexed.segments[0].words]
+    while words and words[0].rsplit("/", 1)[-1] == "nohup":
+        words = _without_caffeinate(words[1:])
+    words = _without_caffeinate(words)
+    while words and words[0].rsplit("/", 1)[-1] == "nohup":
+        words = _without_caffeinate(words[1:])
+    name = words[0].rsplit("/", 1)[-1] if words else ""
+    if name not in ("ssh", "autossh"):
+        return False
+    values = _SSH_VALUE_OPTIONS | (frozenset("M") if name == "autossh" else frozenset())
+    tunnel = False
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return tunnel and index + 1 < len(words)
+        if len(word) < 2 or not word.startswith("-"):
+            return tunnel  # the destination
+        index += 1
+        for position, letter in enumerate(word[1:], 1):
+            if letter in values:
+                if position == len(word) - 1:
+                    index += 1  # its value is the next word
+                break
+            if letter == "N":
+                tunnel = True
+    return False  # no destination
+
+
 def quiet_by_design(command: str, cwd: str | None = None, *, script: str | None = None) -> bool:
     """A background command whose silence is its normal state: wholly
-    under a real timeout (`is_bounded`) or a perl alarm, a timer, or carrying the marker `#
-    postmortem: silent-wait`. An unbounded wait loop with none of them is still told once."""
+    under a real timeout (`is_bounded`) or a perl alarm, a timer, an `ssh -N` tunnel, or
+    carrying the marker `# postmortem: silent-wait`. An unbounded wait loop with none of them is
+    still told once."""
     return bool(_SILENT_WAIT_RE.search(command) or (script and _SILENT_WAIT_RE.search(script))) \
-        or is_timer(command) \
+        or is_timer(command) or is_ssh_tunnel(command) \
         or under_its_own_alarm(command, cwd) or is_bounded(command, cwd)
 
 

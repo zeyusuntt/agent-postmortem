@@ -115,12 +115,12 @@ def test_pyproject_plugin_and_package_versions_are_all_0_6_1():
     a version bump that only kept two of the three in sync would still
     pass a pure-equality check."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.6.2"
+    assert pyproject["project"]["version"] == "0.6.3"
     plugin = _load_json(PLUGIN_ROOT / ".claude-plugin" / "plugin.json")
-    assert plugin["version"] == "0.6.2"
+    assert plugin["version"] == "0.6.3"
     import agent_postmortem
 
-    assert agent_postmortem.__version__ == "0.6.2"
+    assert agent_postmortem.__version__ == "0.6.3"
 
 
 def test_pyproject_declares_agent_postmortem_as_primary_and_postmortem_as_alias():

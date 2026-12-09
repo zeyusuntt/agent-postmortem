@@ -228,6 +228,8 @@ def test_a_timer_by_its_full_path_arms_the_deadline(tmp_path, monkeypatch, capsy
 
 @pytest.mark.parametrize(
     "command", ["sleep 3600", '/bin/sleep 1500; echo "deadline reached"',
+                "caffeinate -s -i -t 43200", "caffeinate -it 600; echo up",
+                "ssh -N -o ExitOnForwardFailure=yes -L 8080:localhost:80 host",
                 "cd /tmp/work; perl -e 'alarm 16200; exec @ARGV' ./run.sh pilot > o.log"])
 def test_a_timer_or_an_alarmed_run_is_not_told_as_silent(tmp_path, monkeypatch, capsys, command):
     from test_worker_notice import _hook
@@ -254,6 +256,11 @@ def _others(m: Manager) -> None:
         _session(m, short)
 
 
+def _listed_rows(text: str) -> str:
+    """The indented rows, not the BACKGROUND summary line (which names the oldest hidden one)."""
+    return "\n".join(row for row in text.splitlines() if row.startswith("  "))
+
+
 def test_a_worker_lists_only_what_it_launched(tmp_path, monkeypatch, capsys):
     m = Manager(tmp_path)
     _others(m)
@@ -265,7 +272,7 @@ def test_a_worker_lists_only_what_it_launched(tmp_path, monkeypatch, capsys):
     line = next(row for row in text.splitlines() if row.startswith("BACKGROUND"))
     assert "3 sessions on this machine: 3 blocked" in line, line
     assert "this session launched 1" in line and "scan lists the rest" in line, line
-    assert mine in _row(text, "BLOCKED") and "not-ours" not in text, text
+    assert mine in _row(text, "BLOCKED") and "not-ours" not in _listed_rows(text), text
 
 
 def test_a_worker_that_launched_none_gets_one_line(tmp_path, monkeypatch, capsys):
@@ -274,7 +281,64 @@ def test_a_worker_that_launched_none_gets_one_line(tmp_path, monkeypatch, capsys
     _bg(monkeypatch)
     text = _status(m, capsys, "--local")
     assert "2 sessions on this machine: 2 blocked" in text and "launched none" in text, text
-    assert "not-ours" not in text and "\n  BLOCKED" not in text, text
+    assert "not-ours" not in _listed_rows(text) and "\n  BLOCKED" not in text, text
+
+
+def _two_blocked_others(m: Manager) -> tuple[str, str]:
+    young = old = ""
+    for short, ago, name in (("0a0b0c01", 3600, "newer-one"), ("0a0b0c02", 3 * 3600, "older-one")):
+        m.job(short, state="blocked", needs="awaiting input", mtime_ago=ago, name=name)
+        public = _session(m, short)
+        young, old = (public, old) if ago == 3600 else (young, public)
+    return young, old
+
+
+def _background_line(text: str) -> str:
+    return next(row for row in text.splitlines() if row.startswith("BACKGROUND"))
+
+
+def test_a_worker_names_the_oldest_blocked_session_it_hides(tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    young, old = _two_blocked_others(m)
+    _bg(monkeypatch)
+    line = _background_line(_status(m, capsys))
+    assert "this session launched none, scan lists them; the oldest blocked: " in line, line
+    assert f"{old} (blocked 3h)" in line and young not in line, line
+    assert "older-one" not in line and "0a0b0c02" not in line, line
+    named = _background_line(_status(m, capsys, "--local"))
+    assert f"{old}  older-one (blocked 3h)" in named, named
+    raw = _background_line(_status(m, capsys, "--raw"))
+    session_id = "-".join(("0a0b0c02", "0000", "4000", "8000", "0" * 12))  # synthetic, built here
+    assert f"{session_id} " in raw and "(blocked 3h)" in raw, raw
+
+
+def test_a_worker_with_its_own_rows_still_names_the_hidden_oldest(tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    _, old = _two_blocked_others(m)
+    m.launched()
+    m.job(state="working", tempo="blocked", needs=PERMISSION, mtime_ago=60)
+    _session(m, SHORT)
+    _bg(monkeypatch)
+    line = _background_line(_status(m, capsys))
+    assert "scan lists the rest; the oldest blocked: " in line and old in line, line
+
+
+def test_nothing_is_added_when_no_blocked_session_is_hidden(tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    for short in ("0a0b0c01", "0a0b0c02"):
+        m.job(short, state="working", mtime_ago=3600, name="busy")
+        _session(m, short)
+    _bg(monkeypatch)
+    line = _background_line(_status(m, capsys))
+    assert "oldest blocked" not in line and line.endswith("scan lists them"), line
+
+
+def test_an_interactive_session_has_no_oldest_blocked_addition(tmp_path, monkeypatch, capsys):
+    m = Manager(tmp_path)
+    _two_blocked_others(m)
+    _bg(monkeypatch, kind="interactive")
+    text = _status(m, capsys)
+    assert "oldest blocked" not in text and text.count("  BLOCKED") == 2, text
 
 
 def test_an_interactive_session_still_sees_the_machine(tmp_path, monkeypatch, capsys):

@@ -36,12 +36,13 @@ def _contents(value: object) -> str:
 
 
 def _launched(path: Path, info, short: str) -> bool:
-    try:
-        with path.open("rb") as handle:
-            handle.seek(max(0, info.st_size - _TAIL_BYTES))
-            raw = handle.read(_TAIL_BYTES)
+    try:  # non-blocking and checked on the open file: a swapped-in FIFO is refused
+        read = workers.read_regular_range(path, max(0, info.st_size - _TAIL_BYTES), _TAIL_BYTES)
     except OSError:
         return False
+    if read is None:
+        return False
+    raw = read[0]
     lines = raw.split(b"\n")
     if info.st_size > _TAIL_BYTES:
         lines = lines[1:]  # a partial first entry never proves a launch

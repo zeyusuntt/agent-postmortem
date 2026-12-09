@@ -19,6 +19,8 @@ import os
 import stat
 from pathlib import Path
 
+from . import workers
+
 # A command whose files have not changed for this long is silent (the
 # per-call hook and status say so, never more than once per command).
 SILENT_SECONDS = 1800.0
@@ -60,11 +62,12 @@ _UNREADABLE = object()  # a tail that could not be read, unlike an empty one
 
 def _last_line(path: str, size: int):
     try:
-        with Path(path).open("rb") as handle:
-            handle.seek(max(0, size - _TAIL_BYTES))
-            tail = handle.read(_TAIL_BYTES)
+        got = workers.read_regular_range(path, max(0, size - _TAIL_BYTES), _TAIL_BYTES)
     except OSError:
         return _UNREADABLE
+    if got is None:
+        return _UNREADABLE  # a pipe swapped in after the stat never answers a read
+    tail = got[0]
     lines = [line.strip() for line in tail.decode("utf-8", "replace").splitlines()]
     lines = [line for line in lines if line]
     return lines[-1] if lines else None
@@ -76,11 +79,13 @@ def _tail_lines(main: Path | str, info: os.stat_result) -> list[bytes] | None:
     if not stat.S_ISREG(info.st_mode):
         return None
     try:
-        with Path(main).open("rb") as handle:
-            handle.seek(max(0, info.st_size - _TOOL_TAIL_BYTES))
-            raw = handle.read(_TOOL_TAIL_BYTES)
+        got = workers.read_regular_range(main, max(0, info.st_size - _TOOL_TAIL_BYTES),
+                                         _TOOL_TAIL_BYTES)
     except OSError:
         return None
+    if got is None:
+        return None
+    raw = got[0]
     lines = raw.split(b"\n")
     # the first is only the end of a line
     return lines[1:] if info.st_size > _TOOL_TAIL_BYTES else lines
@@ -299,28 +304,34 @@ def running_commands(main, now: float) -> list[dict]:
 def live_session_kind(session_id: str, sessions_root: Path) -> str | None:
     """The `kind` of the live Claude Code process that runs this session (`bg`, `interactive`),
     or None when no session file names it or its pid is gone."""
-    return live_sessions(sessions_root).get(session_id)
+    return (live_sessions(sessions_root) or {}).get(session_id)
 
 
-def live_sessions(source: Path | SessionInventory) -> dict[str, str]:
-    """Every session a live Claude Code process runs, by session id, with its `kind`. Signal 0
+def live_sessions(source: Path | SessionInventory) -> dict[str, str] | None:
+    """Every session a live Claude Code process runs, by session id, with its `kind`, or None
+    when the sessions folder cannot be told, as `live_session_ids` does: none, or one that cannot
+    be listed (an empty dict is a folder with no live process in it; a record that cannot be read
+    leaves the others named). Signal 0
     shows only that a pid exists, not whose it is: a session file left by a crash whose pid was
     reused would read as live, so a STALLED reading also needs the job's own state to say
     `working` (session_stall). A caller's inventory reuses the same read."""
-    records = source.records if isinstance(source, SessionInventory) \
-        else live_session_records(source)
+    inventory = source if isinstance(source, SessionInventory) else session_inventory(source)
+    if not inventory.listed:
+        return None
+    records = inventory.records
     return {sid: data.get("kind") if isinstance(data.get("kind"), str) else "unknown"
             for sid, data in records.items()}
 
 
 class SessionInventory:
-    __slots__ = ("records", "live_ids", "manager_records")
+    __slots__ = ("records", "live_ids", "manager_records", "listed")
 
     def __init__(self, records: dict[str, dict], live_ids: set[str] | None,
-                 manager_records: list[dict] | None = None):
+                 manager_records: list[dict] | None = None, listed: bool = True):
         self.records = records
         self.live_ids = live_ids
         self.manager_records = manager_records or []
+        self.listed = listed  # False: no sessions folder, or one that cannot be listed
 
 
 def session_inventory(sessions_root: Path) -> SessionInventory:
@@ -330,20 +341,20 @@ def session_inventory(sessions_root: Path) -> SessionInventory:
     managers: list[dict] = []
     try:
         if not sessions_root.is_dir():
-            return SessionInventory(found, None)
+            return SessionInventory(found, None, listed=False)
         files = sorted(path for path in sessions_root.iterdir()
                        if path.name.endswith(".json"))
     except OSError:
-        return SessionInventory(found, None)
+        return SessionInventory(found, None, listed=False)
     complete = len(files) <= _SESSION_FILES_MAX
     for path in files[:_SESSION_FILES_MAX]:
         try:
-            st = path.stat()
-            if not stat.S_ISREG(st.st_mode) or st.st_size > _SESSION_FILE_BYTES:
+            raw = workers.read_regular_bytes(path, _SESSION_FILE_BYTES)
+            if raw is None:
                 complete = False
                 continue  # a pipe with no writer never answers a read
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
             complete = False
             continue
         session_id = data.get("sessionId") if isinstance(data, dict) else None
@@ -416,7 +427,7 @@ job's own state must still read `working`."""
     if job_state != "working":
         return None  # its job settled (or it has none): a pid read as live may be reused
     kinds = live_sessions(sessions_root) if live is None else live
-    if kinds.get(session_id) != "bg":
+    if kinds is None or kinds.get(session_id) != "bg":
         return None
     quiet = [c["silent_seconds"] for c in silent if c["silent_seconds"] is not None]
     return {

@@ -14,7 +14,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import commands, events, live, stalls, state, workers
+from . import commands, events, live, sender, stalls, state, workers
 from .redact import Redactor
 
 # Claude Code's own tool names: the only tool names status prints (a plugin or MCP tool name can
@@ -232,7 +232,7 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
     stalled: dict[Path, dict] = {}
     waiting: dict[Path, dict] = {}
     if eligible:
-        kinds = stalls.live_sessions(inventory if inventory is not None else sessions_root)
+        kinds = stalls.live_sessions(inventory if inventory is not None else sessions_root) or {}
         candidates = []
         for job_dir, session_id, mtime in eligible:
             main = _job_transcript(projects_root, session_id)
@@ -280,7 +280,7 @@ def _background(jobs_root: Path, projects_root: Path, now: float, *,
             listed.append({"session": live.session_public_id(matches[0]) if matches else None,
                            "state": "stalled", "age_seconds": stall["idle_seconds"],
                            "session_id": session_id, "name": name, "cwd": cwd,
-                           "stall": stall,
+                           "stall": stall, "short": job_dir.name,
                            "mine": isinstance(launch, dict) and workers.created_during(
                                workers.read_job(str(job_dir / "state.json")) or {},
                                launch.get("ts"), launch.get("end"))})
@@ -453,9 +453,69 @@ def _commands(main: live.MainFacts, stamp: float) -> dict:
     running = stalls.running_commands(main, stamp)
     for row in running:
         row["command"] = main.shells[row["task_id"]].get("command")
+    ends = live._WORKFLOW_END_WORDS
+    outside = sum(1 for shell in main.shells.values() if isinstance(shell, dict)
+                  and outside_signal({**shell, "end": ends.get(shell.get("end"))}))
     return {"counts": counts,
             "oldest_running_seconds": round(stamp - oldest) if oldest is not None else None,
-            "running": running}
+            "running": running, **({"outside_signal": outside} if outside else {})}
+
+
+_SIGNALS = {143: "SIGTERM", 137: "SIGKILL"}
+
+
+def _signal_candidate(row: dict) -> bool:
+    code = row.get("exit_code")
+    if isinstance(code, bool) or code not in _SIGNALS or row.get("end") not in ("failed", "killed"):
+        return False
+    return not (row.get("self_stopped") is True or row.get("low_memory") is True
+                or row.get("timed_out") is True)
+
+
+def _number(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) \
+        else None
+
+
+def own_deadline(row: dict) -> bool:
+    """True for a command that ran wholly under a real `timeout` (`commands.is_bounded`) and
+    ended the way that `timeout` ends its child: exit 137 only when its signal is KILL or it has
+    a kill-after, exit 143 only with `--preserve-status` and the TERM signal. When the launch and
+    the end are both known the run also lasted at least the duration less a second (the duration
+    itself for a 137 with a kill-after and a signal that is not KILL: the KILL follows the TERM
+    only after the kill-after); a shorter run was ended from outside. A perl alarm exits 142, so
+    neither code is its own. Anything not read with certainty is an outside signal (the shell's
+    working directory is not kept, so a redirect is judged without one)."""
+    command = row.get("command")
+    if not _signal_candidate(row) or not isinstance(command, str) \
+            or not commands.is_bounded(command, None):
+        return False
+    terms = commands.timeout_terms(command)
+    if terms is None:
+        return False
+    if row["exit_code"] == 137:
+        if not terms.kills:
+            return False
+    elif not (terms.preserve_status and terms.term):
+        return False
+    launched, ended = _number(row.get("ts")), _number(row.get("end_ts"))
+    if launched is not None and ended is not None:
+        # -k delays only the TERM-then-KILL path: a 137 by a signal that is not KILL
+        needed = terms.seconds if row["exit_code"] == 137 and terms.kill_after \
+            and not terms.kill_signal else terms.seconds - 1
+        if ended - launched < needed:
+            return False
+    return True
+
+
+def outside_signal(row: dict) -> str | None:
+    """docs/DESIGN.md 4.14.4 (0.6.3): `SIGTERM` or `SIGKILL` for a command that ended failed or
+    killed with exit 143 or 137 and that the session did not stop, the system did not stop for
+    low memory, the runtime's own Bash timeout did not end and its own deadline (`own_deadline`)
+    did not end; else None."""
+    if not _signal_candidate(row) or own_deadline(row):
+        return None
+    return _SIGNALS[row["exit_code"]]
 
 
 def _failed_commands(main: live.MainFacts, stamp: float) -> list[dict]:
@@ -480,11 +540,72 @@ def _failed_commands(main: live.MainFacts, stamp: float) -> list[dict]:
         last = segments[-1] if segments else None
         grep = bool(last and last.words and Path(last.words[0].text).name == "grep"
                     and (len(segments) == 1 or segments[-2].sep_after in ("|", "|&")))
-        rows.append({"task_id": task, "end": end, "ended_seconds": age,
-                     "exit_code": code, "command": text, "grep_no_match": grep,
-                     "low_memory": end == "killed" and shell.get("low_memory") is True})
+        row = {"task_id": task, "end": end, "ended_seconds": age,
+               "exit_code": code, "command": text, "grep_no_match": grep,
+               "low_memory": end == "killed" and shell.get("low_memory") is True,
+               "launch_tool": shell.get("tool"),
+               "launch_ts": _number(shell.get("ts"))}
+        facts = {**shell, "end": end, "exit_code": code}
+        signal = outside_signal(facts)
+        if own_deadline(facts):
+            row["own_deadline"] = True
+        if signal is not None:
+            row["signal"] = signal
+            row["end_ts"] = at if isinstance(at, (int, float)) and not isinstance(at, bool) \
+                else None
+        rows.append(row)
     return sorted(rows, key=lambda row: (row["ended_seconds"] is None,
                                          row["ended_seconds"] or 0, row["task_id"]))
+
+
+def _senders(rows: list[dict], main_path: Path, projects_root: Path, jobs_root: Path) -> None:
+    """Each outside-signal row of `--failed` gets `sender`: the matching kill command closest in
+    time on record, or None (4.14.4, 0.6.3). The transcripts are read once for all rows."""
+    todo = [row for row in rows if row.get("signal") and isinstance(row.get("end_ts"), float)
+            and isinstance(row.get("command"), str)]
+    launches = {row["task_id"]: row.pop("launch_tool", None) for row in rows}
+    launched = {row["task_id"]: row.pop("launch_ts", None) for row in rows}
+    if not todo:
+        return
+    for row in todo:
+        row["sender"] = None
+    low = min(row["end_ts"] for row in todo) - sender.WINDOW_BEFORE_SECONDS
+    high = max(row["end_ts"] for row in todo) + sender.WINDOW_AFTER_SECONDS
+    kills, skipped, root_unlisted = sender.collect(projects_root, main_path, low, high)
+    for row in todo:
+        if skipped:
+            row["unread_transcripts"] = skipped
+        if root_unlisted:
+            row["projects_unlisted"] = True
+    names: dict[str, str | None] = {}
+    for row in todo:
+        tool = launches.get(row["task_id"])
+        found = sender.likely_sender(kills, row["command"], row["end_ts"],
+                                     (main_path, tool) if isinstance(tool, str) else None,
+                                     launched.get(row["task_id"]))
+        if found is None:
+            continue
+        kill, after = found
+        own = kill.path == main_path
+        session_id = kill.path.stem
+        if session_id not in names:
+            names[session_id] = _job_name_of(jobs_root, session_id)
+        row["sender"] = {"own": own, "session": live.session_public_id(kill.path),
+                         "session_id": session_id, "name": names[session_id],
+                         "before_seconds": max(0, round(row["end_ts"] - kill.ts)),
+                         "at_end": after,
+                         "command": kill.text}
+
+
+def _job_name_of(jobs_root: Path, session_id: str) -> str | None:
+    try:
+        job_dirs = sorted(p for p in jobs_root.iterdir() if p.is_dir())
+    except OSError:
+        return None
+    for job_dir in job_dirs:
+        if live._read_job_state(job_dir)[1] == session_id:
+            return _job_name_and_cwd(job_dir)[0]
+    return None
 
 
 def _command_preview(value: object, redactor: Redactor) -> str | None:
@@ -582,12 +703,14 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
         background_rows = _background(follower.jobs_root, projects_root, stamp,
                                       mine=follower.main.workers)
         # a background worker owns none of the machine's other sessions
-        kinds = stalls.live_sessions(stalls.default_sessions_root(follower.main_path))
+        kinds = stalls.live_sessions(stalls.default_sessions_root(follower.main_path)) or {}
         # with a launch whose id it never saw, or past the facts' bound, any row may be its own
         if kinds.get(follower.main_path.stem) == "bg" and not follower.main.unlinked_launches \
                 and len(follower.main.workers) < workers.WORKERS_KEPT:
             background_rows["launched"] = len(follower.main.workers)
     failed_rows = _failed_commands(follower.main, stamp) if failed else []
+    if failed:
+        _senders(failed_rows[:50], main_path, projects_root, follower.jobs_root)
     return {
         "session": follower.public_id, "counts": counts,
         "subagents": rows,
@@ -608,7 +731,8 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
                 for run_id in follower.main.workflows)),
         "background": background_rows,
         "names_unavailable": follower.names.unavailable,
-        "history": _history(main_path, stamp),
+        "history": _history(main_path, stamp, {row["short"] for row in background_rows["sessions"]
+                                               if row.get("short") and row.get("session")}),
     }
 
 
@@ -616,10 +740,11 @@ def snapshot(main_path: Path, *, now=time.time, jobs_root: Path | None = None,
 HISTORY_SECONDS = 86400.0
 
 
-def _history(main_path: Path, now: float) -> list[dict]:
+def _history(main_path: Path, now: float, listed: frozenset | set = frozenset()) -> list[dict]:
     """Each worker this session launched with trouble in the last day, as the events log holds
-    it, except one still in that trouble now (BACKGROUND lists it): `{short, session, session_id,
-    intervals}`."""
+    it, except one still in that trouble now that a BACKGROUND row (its short id in `listed`)
+    shows: `{short, session, session_id, intervals}`. A worker whose job was removed before its
+    trouble was closed has no such row, so its open trouble stays here."""
     # every row the log keeps, so a block that began before the day is still whole; the spans
     # that reach into the day are kept
     rows = events.read(launcher=main_path.stem)
@@ -637,7 +762,7 @@ def _history(main_path: Path, now: float) -> list[dict]:
             continue
         text = events.words(spans)
         if text is None or (spans[-1]["until"] is None
-                            and spans[-1]["class"] in events.LIVE_TROUBLE):
+                            and spans[-1]["class"] in events.LIVE_TROUBLE and short in listed):
             continue
         session_id = next((row["session"] for row in reversed(own)
                            if isinstance(row.get("session"), str)), None)
@@ -765,7 +890,10 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
             parts.append(part)
         lines.append(_row("COMMANDS", f"{sum(command_counts.values())} in the background: "
                                       f"{', '.join(parts)}; status checks only whether they "
-                                      f"still write"))
+                                      f"still write"
+                                      + (f"; {commands['outside_signal']} ended by an outside "
+                                         f"signal (status --failed names the sender)"
+                                         if commands.get("outside_signal") else "")))
         silent = [row for row in commands.get("running") or []
                   if row.get("silent") or (not row.get("quiet_by_design")
                                             and row.get("silent_seconds") is not None
@@ -813,17 +941,28 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
             background["counts"].items(), key=lambda kv: (order.get(kv[0], 9), kv[0])))
         launched = background.get("launched")
         scope = ""
-        if isinstance(launched, int):  # the session is itself a background worker
-            scope = (f"; this session launched {launched}, scan lists the rest" if launched
-                     else "; this session launched none, scan lists them")
-        lines.append(f"BACKGROUND {_plural(total_bg, 'session')} on this machine: {breakdown}"
-                     f"{scope}")
         # its own workers first; another session's old blocked row is
         # one more on a line of its own, so the one that matters is not skimmed past
         rows = background["sessions"]
-        if isinstance(launched, int):
+        if isinstance(launched, int):  # the session is itself a background worker
+            scope = (f"; this session launched {launched}, scan lists the rest" if launched
+                     else "; this session launched none, scan lists them")
             rows = [entry for entry in rows
                     if entry.get("mine") or entry.get("session") == snap["session"]]
+            # a worker wondering whether it is the blocked one is told which one is oldest
+            hidden = [e for e in background["sessions"] if e not in rows
+                      and e.get("state") == "blocked"
+                      and (e.get("session_id") if redactor.level == "raw" else e.get("session"))]
+            if hidden:
+                oldest = max(hidden, key=lambda e: e.get("age_seconds") or 0)
+                who = oldest.get("session_id") if redactor.level == "raw" else oldest["session"]
+                if named and oldest.get("name"):
+                    who += f"  {oldest['name']}"
+                scope += f"; the oldest blocked: {who}"
+                if oldest.get("age_seconds") is not None:
+                    scope += f" (blocked {_age(oldest['age_seconds'])})"
+        lines.append(f"BACKGROUND {_plural(total_bg, 'session')} on this machine: {breakdown}"
+                     f"{scope}")
         old = [e for e in rows if _old_blocked(e)]
         for entry in sorted((e for e in rows if not _old_blocked(e)),
                             key=lambda e: not e.get("mine")):
@@ -881,17 +1020,48 @@ def render_text(snap: dict, redactor: Redactor, now: float | None = None) -> str
             fixed.add(len(lines))
             code = row.get("exit_code")
             reason = " (low memory)" if word == "killed" and row.get("low_memory") is True else ""
+            how = f": ended by an outside {row['signal']}" if row.get("signal") else (
+                ": its own deadline ended it" if row.get("own_deadline") else "")
             lines.append(_row("", f"{row['task_id']}  {word} "
                               f"{_age_or_unknown(row.get('ended_seconds'))} ago{reason}, "
-                              f"exit {code if code is not None else '-'}: "
+                              f"exit {code if code is not None else '-'}{how}: "
                               f"{_command_preview(row.get('command'), redactor) or '-'}"
                               + (" (grep found nothing?)" if row.get("grep_no_match") else "")))
+            if row.get("signal") and "sender" in row:  # a row the search skipped has no line
+                fixed.add(len(lines))  # the row's own disclosure; not redacted twice
+                lines.append(_row("", "  " + _sender_words(row, redactor)))
     if snap.get("failed_commands_omitted"):
         lines.append(_row("", f"... and {snap['failed_commands_omitted']} more"))
     if redactor.level == "raw":
         return "\n".join(lines) + "\n"
     return "\n".join(line if index in fixed else redactor(line)
                      for index, line in enumerate(lines)) + "\n"
+
+
+def _sender_words(row: dict, redactor: Redactor) -> str:
+    """The sender line of an outside-signal row, never redacted again by the caller. Fixed words,
+    an alias, a session id at raw, a name from --local (redacted at --local), and the command
+    preview of the failed row's rules (`_command_preview`)."""
+    found = row.get("sender")
+    if not found:
+        unread = row.get("unread_transcripts")
+        said = ["the projects folder could not be listed"] if row.get("projects_unlisted") else []
+        if unread:
+            said.append(f"{unread} transcript{' was' if unread == 1 else 's were'} too large, "
+                        f"too many or unreadable")
+        return "no kill command on record matches it" + (f" ({'; '.join(said)})" if said else "")
+    if found.get("own"):
+        who = "this session"
+    else:
+        who = f"session {found['session_id'] if redactor.level == 'raw' else found['session']}"
+        if redactor.level == "local" and found.get("name"):  # as a BACKGROUND row: alias, name
+            who += f"  {redactor(found['name'])}"
+        elif redactor.level == "raw" and found.get("name"):
+            who += f"  {found['name']}"
+    when = "at the end" if found.get("at_end") else \
+        f"{_age(found['before_seconds'])} before the end"
+    return (f"likely sender: {who}, {when}: "
+            f"{_command_preview(found.get('command'), redactor) or '-'}")
 
 
 def _old_blocked(entry: dict) -> bool:
@@ -950,6 +1120,16 @@ def render_json(snap: dict, redactor: Redactor) -> str:
         command.pop("quiet_by_design", None)
     for command in shown.get("failed_commands") or []:
         command["command"] = _command_preview(command.get("command"), redactor)
+        command.pop("end_ts", None)
+        found = command.get("sender")
+        if isinstance(found, dict):
+            found["command"] = _command_preview(found.get("command"), redactor)
+            if redactor.level != "raw":
+                found.pop("session_id", None)
+            if redactor.level != "local" and redactor.level != "raw":
+                found.pop("name", None)
+            elif isinstance(found.get("name"), str) and redactor.level == "local":
+                found["name"] = redactor(found["name"])
     named = redactor.level in ("local", "raw")
     for entry in shown["background"]["sessions"]:
         if redactor.level != "raw":

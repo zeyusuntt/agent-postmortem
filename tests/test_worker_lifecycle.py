@@ -14,7 +14,9 @@ told; nor is a stop or a removal after the worker delivered. Synthetic data only
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -619,6 +621,17 @@ def test_restart_times_use_only_native_notes_in_the_window_after_launch(tmp_path
     assert workers.restart_times(root, data, 0, 1000) == [100, 200, 999, 1000]
 
 
+def _spy_range_reads(monkeypatch, reads):
+    """Record the length of each bounded read of a file made through workers.read_regular_range."""
+    real = workers.read_regular_range
+
+    def spy(path, offset, length):
+        reads.append(length)
+        return real(path, offset, length)
+
+    monkeypatch.setattr(workers, "read_regular_range", spy)
+
+
 def test_restart_times_read_only_the_last_256kb_of_a_regular_file(tmp_path, monkeypatch):
     from live_helpers import write_jsonl
     root = tmp_path / "projects"
@@ -645,6 +658,7 @@ def test_restart_times_read_only_the_last_256kb_of_a_regular_file(tmp_path, monk
             assert size <= (4 << 20) + 1  # the fallback scans bounded lines, not whole JSON
             return self.handle.readline(size)
     monkeypatch.setattr(Path, "open", lambda self, *a, **kw: ReadSpy(original(self, *a, **kw)))
+    _spy_range_reads(monkeypatch, reads)
     data = {"sessionId": "worker-session"}
     assert workers.restart_times(root, data, 0, 1000) == [999]
     assert reads == [1 << 18]
@@ -892,6 +906,8 @@ def test_the_reaper_check_keeps_the_existing_stall_read_budget(tmp_path, monkeyp
     fallback_reads = []
 
     def opened_worker(target, *args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_open_regular":
+            return opened(target, *args, **kwargs)  # a bounded helper read, not the full read counted here
         if target == path:
             fallback_reads.append(target)
         return opened(target, *args, **kwargs)
@@ -979,8 +995,6 @@ def test_an_unclassified_restart_job_still_tells_its_new_reaper_notice(
 
 def test_an_unchanged_recent_job_does_not_read_its_transcript(
         tmp_path, monkeypatch, capsys):
-    from pathlib import Path
-
     m = Manager(tmp_path)
     m.launched(ago=7200)
     path = _reaped_commands(m)
@@ -988,14 +1002,15 @@ def test_an_unchanged_recent_job_does_not_read_its_transcript(
     m.job(state="working", tempo="active", created_ago=7200)
     assert _hook(monkeypatch, capsys, m) == ""
     reads = []
-    original = Path.open
+    original = os.open
 
     def opened(target, *args, **kwargs):
-        if target == path:
+        # every transcript read goes through workers._open_regular or iter_regular_lines: os.open
+        if os.fspath(target) == str(path):
             reads.append(target)
         return original(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(os, "open", opened)
     assert _hook(monkeypatch, capsys, m) == ""
     assert _hook(monkeypatch, capsys, m) == ""
     assert reads == []
@@ -1032,6 +1047,7 @@ def test_changed_job_reaper_read_is_bounded_and_accepts_notice_without_launch(
             return self.handle.readline(size)
 
     monkeypatch.setattr(Path, "open", lambda self, *a, **kw: ReadSpy(original(self, *a, **kw)))
+    _spy_range_reads(monkeypatch, reads)
     data = {"sessionId": "worker-session"}
     # The lower bound is inclusive worker launch minus the usual five seconds of slack.
     assert hooks_cli.reaped_commands_since(root, data, 1004) == [("b00000001", 999)]
@@ -1238,6 +1254,8 @@ def test_worker_notice_fallbacks_share_one_full_read_and_defer_the_rest(
     full_reads = []
 
     def opened(path, flags, *args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_open_regular":
+            return original(path, flags, *args, **kwargs)  # a bounded helper read, not the full read counted here
         if path in paths:
             full_reads.append(path)
         return original(path, flags, *args, **kwargs)
@@ -1395,6 +1413,8 @@ def test_a_self_stopped_reaper_notice_with_busy_job_does_not_starve_a_stalled_si
     stall_reads = []
 
     def opened(opened_path, flags, *args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_open_regular":
+            return original(opened_path, flags, *args, **kwargs)  # a bounded helper read, not the full read counted here
         if opened_path == path:
             full_reads.append(path)
         return original(opened_path, flags, *args, **kwargs)
@@ -1461,6 +1481,8 @@ def test_a_shrunken_self_stop_transcript_does_not_keep_starving_a_stalled_siblin
     full_reads = []
 
     def opened(opened_path, flags, *args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_open_regular":
+            return original(opened_path, flags, *args, **kwargs)  # a bounded helper read, not the full read counted here
         if opened_path == path:
             full_reads.append(path)
         return original(opened_path, flags, *args, **kwargs)

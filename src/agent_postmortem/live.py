@@ -116,12 +116,13 @@ class Tail:
             return []
         entries: list[dict] = []
         try:
-            with self.path.open("rb") as handle:
-                handle.seek(self.offset)
-                data = handle.read()
+            got = workers.read_regular_range(self.path, self.offset, None)
         except OSError:
+            got = None
+        if got is None:  # unreadable, or a pipe swapped in after the stat
             self.failed = True
             return []
+        data = got[0]
         end = data.rfind(b"\n")
         if end < 0:
             return []
@@ -707,6 +708,7 @@ class MainFacts:
             if status and (tool == shell.get("tool") or (not tool and not shell.get("end"))):
                 details = _command_end_metadata(shell.get("end"), shell, status, metadata)
                 shell["end"] = status
+                shell.pop("timed_out", None)
                 shell.update(details)
         return named
 
@@ -1019,6 +1021,8 @@ class MainFacts:
                       and "was stopped because the system is running low on memory"
                       in summary.group(1))
         metadata = {"end_ts": ts, "exit_code": exit_code, "low_memory": low_memory}
+        if summary is not None and markers.BASH_TIMEOUT[1] in summary.group(1):
+            metadata["timed_out"] = True  # the runtime's own timeout, never an outside signal
         if command is not None and self._command_end(*command, metadata):
             return  # a background command's end, in any of its envelope shapes
         if reader._parse_envelope(text) is None and not (

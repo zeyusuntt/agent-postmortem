@@ -5169,7 +5169,12 @@ background worker ("BACKGROUND 25 sessions" in a worker that owns none of
 them) the text lists only the rows it launched and the count line ends `; this session launched
 <n>, scan lists the rest`, unless a `claude --bg` call's result named fewer ids than it launched, its
 call aged out unanswered, or it is past the 128-launch bound, when any row may be its own and all
-stay; `--json` keeps every row, with `mine`.
+stay; `--json` keeps every row, with `mine`. When the rows are filtered so and a blocked session was left
+out, the count line ends `; the oldest blocked: <label> (blocked <age>)`: the longest blocked of the hidden
+ones, labelled as its row would be (the alias, the session id at `--raw`, plus its name from `--local`;
+the age is left out when the data has none), so a worker can tell whether it is the blocked one without a
+second command. The line passes the redactor like the rows. Nothing is added when no blocked session was
+hidden, or when every row is listed (`tests/test_four_workers_report.py`).
 The tool's label and the short
 id, with the `claude attach` or `claude logs` that helps, are shown from `--local`; the worker's
 own words are shown at no level. `--json` adds `class` and `mine` to each listed entry, and `label`
@@ -5250,8 +5255,10 @@ Each indented line names the native task id, silence age, launch age and the fir
 of the command on one line. An unknown value reads `-`. Task ids stay visible at share level.
 Previews pass through the usual redactor before truncation at share level; `--local` and
 `--raw` show the original command preview, with control characters and whitespace normalized.
-The ordinary COMMANDS count row does not change. Running-command JSON keeps its existing
-fields and carries no command text.
+The ordinary COMMANDS count row ends `; <n> ended by an outside signal (status --failed names the
+sender)` when the session's facts hold such a command, counted from the facts alone with no
+transcript read (JSON `commands.outside_signal`, present only above 0); otherwise it does not change.
+Running-command JSON keeps its existing fields and carries no command text.
 
 `status --failed` appends separate FAILED COMMANDS, KILLED COMMANDS and STOPPED COMMANDS
 groups after the usual output. It lists the newest 50 ended commands in total, newest end
@@ -5264,9 +5271,80 @@ command text reads `-`; missing end times sort after known times. Exit 1 with a 
 grep pipeline stage adds ` (grep found nothing?)`, since grep returns 1 on no match.
 The command is identified with the existing shell lexer, so a quoted pipe or grep inside an
 argument does not create a stage. The marker makes no claim about the command's other stages.
+A command that ended failed or killed with exit 143 or 137, that the session did not stop itself, that
+Claude Code did not stop for low memory and that the runtime's Bash timeout did not end (`timed_out`,
+kept from the end notice's "Command timed out after") and that did not run wholly under its own
+deadline was ended by an outside signal (`status.outside_signal`). A command is under its own
+deadline when `commands.is_bounded` says one real `timeout` or `gtimeout` bounds all of it (the
+shell's working directory is not kept, so no redirect is judged with one) and it ended the way that
+`timeout` ends its child (`commands.timeout_terms` reads the options, past `nohup`, `caffeinate` and
+the like): exit 137 only when the `timeout` has a KILL signal (`-s KILL`, `-s 9`, `-sKILL`,
+`--signal=KILL`, `--signal KILL`, `SIGKILL`) or a kill-after (`-k D`, `--kill-after=D`); exit 143 only
+with `--preserve-status` and the default TERM signal. A plain `timeout 1800 cmd` exits 124 at its
+deadline, so its 143 or 137 came from outside; a perl alarm exits 142, so neither code is its own
+deadline. When the launch time and the end time are both known the run must also have lasted the
+duration less one second (the duration itself only for exit 137 with a kill-after and a signal
+that is not KILL, since the kill-after delays only the TERM-then-KILL path: measured with
+`/usr/bin/timeout`, `timeout --preserve-status -k 5 2 sleep 10` exits 143 after 2.03 s and
+`timeout -s KILL -k 5 2 sleep 10` exits 137 after 2.01 s); a shorter run was ended from
+outside. What is not read with certainty is an outside signal. `timeout -s KILL 1 sleep 3` and
+`timeout -k 30 1800 cmd` end 137, `timeout --preserve-status 1 sleep 3` ends 143. Such a row reads `exit 143: its
+own deadline ended it` in those fixed words, has no sender line, carries `own_deadline: true` in JSON
+and is not counted on the COMMANDS row. An outside-signal row reads `exit 143: ended by an outside SIGTERM` (137: `SIGKILL`) and
+an indented line names the likely sender. Only `status --failed` looks for it, never a hook
+(`sender.py`): transcripts directly under a project folder of the projects root, changed in the two
+minutes before the end or later, and the session's own transcript, newest first, at most 200 (the own
+one counts within them) and none over 64 MB (the own one too), never through a symlink, read once per
+call for all rows (the newest 50 ended commands); only lines holding the bytes `kill` are parsed.
+Subagent transcripts (in a session's own subfolder) are not searched: a limit, so a kill run by a
+subagent is not found. A Bash call timestamped from 120 s before to 5 s after the end that runs `pkill` or
+`killall` (any segment) matches when `pkill -f PATTERN` finds PATTERN in the dead command's text (a
+plain substring if it does not compile), or `pkill PATTERN` or `killall NAME` matches the program of
+one of its segments (past `caffeinate`, `nohup`, `timeout N`, `env`, `sudo`, `nice`, `time`,
+`command` and assignments); `pkill -x` makes the pattern the whole name (with `-f`, the whole
+command line) and the case-insensitive options are honored as the platform defines them (below).
+`kill PID` cannot be matched by text and is never named. The options are read by the
+rules of the platform the transcripts are read on (`sys.platform`): on macOS `killall -s` and
+`killall -d` send no signal (the man page: "do not send any signal"), so such a `killall` is no kill
+and `-c`, `-u` and `-t` take a value, `pkill` checks every pattern it is given; on Linux `killall -s`
+takes the signal as its value and `pkill` checks its first pattern only. The case options differ too:
+on macOS `pkill -i` ignores case, while `pkill -I` and `killall -I` ask for confirmation (a Bash
+tool call has no tty, so nothing is sent) and `killall -i` is not an option (`unknown signal i`,
+nothing sent), so those three are no kill; on Linux `pkill -i` and `killall -I` ignore case and
+`killall -i` asks for confirmation, so it is no kill. A Bash call
+whose own tool result (a later `user` line with a `tool_result` for the call's id, found by a byte
+search of that transcript) is an error saying the call was refused or blocked (the denial sentences
+of `markers.denial_kind`, `Security: <command> blocked in workspace`, or `PreToolUse:<tool> hook
+blocking error` or `PreToolUse:<tool> hook error` (the wording Claude Code 2.1.318 stores), each with
+an optional `Error: ` prefix) never ran and is no sender; a non-zero exit of a kill that ran is still one. The
+dead command's own launch (the tool_use whose id is the shell's `tool`, in this session) is no
+sender either, and neither is a kill that finished before the dead command's launch (the shell's
+launch time, when known: a kill that ran before the command started, as in "kill the old one,
+relaunch", cannot have ended it). A kill is judged by the time of its own tool result (the call's
+finish: the tool_use time is only when it was written, and the call can wait on a permission prompt
+or the auto-mode classifier and run after the launch) and dropped only when that came before the
+launch; with no result found, by its tool_use time. The latest match at or before the end is named; only when there is none, the earliest
+within the 5 s after it, worded `at the end` (JSON `sender.at_end` true) instead of `0s before the end`:
+`likely sender: this session|session <label>, <age> before the end: <preview>`,
+the label and preview by the rules of the BACKGROUND rows and command previews: the line is never
+redacted a second time, so at `--local` and `--raw` it shows the command as the failed row above it
+and `--json` do, and another session is its alias plus its name (`--local`, the name redacted) or its
+id plus its name (`--raw`), at the default level the alias alone and a redacted preview; with none, the line
+reads `no kill command on record matches it`, so the reader knows it was looked for. When
+transcripts that could hold the sender were left unread (over 64 MB, beyond the newest 200, one that
+cannot be opened or read, or a project folder that cannot be listed, which counts as one), it
+says so: `no kill command on record matches it (N transcripts were too large, too many or unreadable)`
+(`1 transcript was ...` for one). When the projects folder itself cannot be listed (the session's
+own transcript is still read), the note says `the projects folder could not be listed`, beside the
+transcript count when there is one: `(the projects folder could not be listed; 1 transcript was
+too large, too many or unreadable)`
+(JSON `unread_transcripts` on the row, only above 0, and `projects_unlisted: true`, only when it
+could not be listed). A row the search skipped (no end time in
+seconds, or no command text) has no sender line at all and no `sender` key.
 With `--json`, `failed_commands` is the same newest-first list, capped at 50, with `task_id`,
 `end`, `ended_seconds`, `exit_code`, `command`, `grep_no_match` and boolean `low_memory`;
-unknown values are null.
+unknown values are null. An outside signal adds `signal` (`SIGTERM` or `SIGKILL`) and `sender`
+(null, or the matched session and how long before the end, with the kill command's text).
 `failed_commands_omitted` counts overflow. Both keys are absent without `--failed`.
 Native notices retain their end timestamp and exit code through user, queue, attachment and
 early-end paths, with the same tool-use-id matching and leftover precedence. The code comes
@@ -5322,8 +5400,8 @@ redirect, including one around a wrapper the codex parser does not recognize, or
 the codex segment suppresses the stdin rule; redirects inside substitutions and a pipe out of
 codex do not. This `stdin_supplied` fact is stored with the launch and its shell, like `quiet`;
 existing cached launches keep their old facts without a main facts version bump. A command wholly under a real
-timeout (`commands.is_bounded`: the rule `DEADLINE` uses), a timer (`commands.is_timer`: `sleep N` by any
-path, or exactly `python3 -c 'import time; time.sleep(N)'`, N > 0), `[caffeinate -flags] perl -e 'alarm N; exec @ARGV' ...` or `'alarm shift; exec
+timeout (`commands.is_bounded`: the rule `DEADLINE` uses; it reads a numeric signal only as `9`, so `timeout -s 9 N cmd` is bounded and quiet by design, and any other number is not read), a timer (`commands.is_timer`: `sleep N` by any
+path, or exactly `python3 -c 'import time; time.sleep(N)'`, N > 0, or `caffeinate` with no command, no `-w` and only the flags `d i m s u` beside a `-t N`, N > 0, which ends by itself after N seconds as `sleep N` does; a bare `caffeinate` never ends on its own and keeps the softened notice of `commands.designed_wait`), a tunnel (`commands.is_ssh_tunnel`: one segment that is `ssh` or `autossh` by any path, after `nohup` or `caffeinate` flags at most, with `-N` among the options before the destination; with -N ssh runs no remote command and writes nothing while it forwards, and a dead tunnel ends the command, which Claude Code reports. Options parse as ssh parses them: clusters such as `-fNT` count, and the value of `B b c D E e F I i J L l m O o P p Q R S W w` (autossh also `M`), attached or in the next word, is never a flag, so `-o N` and `-LN` are no tunnel; `--` or the first non-option word ends the options, so `ssh host -N` is no tunnel; an expansion, a second segment such as `ssh -N h; echo done`, or a pipe makes it no tunnel), `[caffeinate -flags] perl -e 'alarm N; exec @ARGV' ...` or `'alarm shift; exec
 @ARGV' N ...`, N positive and within 2^31 and no perl option after the script, with only exact, literal steps around it (`commands.under_its_own_alarm`, which
 `DEADLINE` reads too: `cd`, `mkdir -p`, assignments, `echo`, `printf`, `date`, `true`, `ls`, `exit`,
 and `wc -l|-c`, `tail -n N|-N`, `head -n N|-N`, `cut` of a regular file or a pipe, `tee` of a pipe; no
@@ -5412,6 +5490,31 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
 - `PreToolUse` matcher `^Bash$` → `run.sh pre-bash`, timeout 5 (below). run.sh gives it the per-call budget: 1 s for the PATH probe, 3 s for the call.
 - `Stop` → `run.sh stop-watch`, `async: true`, `asyncRewake: true`, timeout 1209600 (below; field
   reports 2026-11-04). Its exit 2 wakes an idle session.
+
+Reading a file Claude Code writes (a session record under `sessions`, a job file, a transcript, a
+background command's output file): a check of the path before the open is not enough, since a FIFO
+swapped in between would hold the open for ever. The readers in `stalls`, `workers`, `worker_sends`,
+`status`, `live`, the sender search, the per-call hook's gate (`hook_gate._read_range`, which must
+never block) and the launcher check (`launcher._launched`) go through the helpers in `workers.py`
+(`read_regular_bytes`, `read_regular_range`, `iter_regular_lines`): the file is opened
+`O_RDONLY | O_NONBLOCK`, the open descriptor is `fstat`ed and anything but a regular file is
+refused. Not blocking is the same for all of them; being bounded is not. `read_regular_bytes` reads
+at most its limit and gives None for a larger file. `read_regular_range` reads at most its `length`
+(each caller keeps its own: the tails of 64 KB to 256 KB, `worker_sends.READ_BYTES`, the gate's
+bytes since its offset); with `length=None`, as `live.Tail.read` calls it, it reads to the end of the
+file. `iter_regular_lines` reads to the end too, one MB at a time; the sender search runs it only on
+transcripts it found at most 64 MB. The reads of `watcher.py` (the Stop `check`
+hook's version read of the main transcript, `watcher.transcript_version`, and the async `stop-watch`
+hook's read of what was appended, `_Watch.active_again`) go through `read_regular_range` with the
+limits they had. The reads of `doctor.py` (a command a person runs, not a hook), of a nested child's
+`.meta.json`, of `watch` and of the run reader open their files the plain way and are not covered. Each caller keeps its size limit and its result for an
+unusable file.
+
+`stalls.live_sessions` (the live sessions by id, with their `kind`) tells an empty answer from
+one that cannot be given, as `live_session_ids` does: a sessions folder that is missing or cannot
+be listed gives None, not an empty dict; a folder with no live process in it gives `{}`, and a
+record that cannot be read still leaves the others named. A caller that needs a live `bg` session
+(the STALLED reading) reads None as not live; `doctor` says the folder cannot be read.
 
 `hook post-tool` and `hook prompt-submit`:
 - Speak only for a new `KILL`, `FAILED` or `CLAIM` ending of one of the session's own
@@ -5519,7 +5622,8 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
   `tail`, which prints only when it ends, so that may be fine. If it should be done by now, stop it
   (TaskStop <task id>) and rerun with </dev/null, a timeout and its output in a file.`, and
   `status`'s COMMANDS row adds `tail prints only at its end`. A command that starts with one plain
-  `sleep N`, `caffeinate` around it or not, says it will be silent that long, so the mark runs from the
+  `sleep N`, `caffeinate` around it or not, or with a `caffeinate -t N` and no command, says it will be
+  silent that long, so the mark runs from the
   end of the sleep (`commands.leading_sleep_seconds`), and what comes after is judged as usual; the
   stdin rule reads its files and does not wait for that. A command already running when a build with this
   rule is installed keeps its cached facts while their facts version stands. This rule alone does not
@@ -5612,7 +5716,9 @@ hooks that fire anyway, and nothing has to be armed. hooks.json gains:
   `;` or `&&`, with no redirect, expansion or substitution (`sleep 1; echo "$(tail -f x)"`
   never ends). A command that is one segment wholly under `timeout`/`gtimeout` with a positive
   duration and a signal that ends it (TERM by default; `-s CONT` and the other signals whose
-  default ends nothing need a positive `-k`), with no expansion or substitution, stdin only
+  default ends nothing need a positive `-k`; a numeric signal is not read except `9`, which is
+  KILL, so `timeout -s 9 60 x` is bounded and not asked about and `timeout -s 15 60 x` is asked
+  about as any signal not read), with no expansion or substitution, stdin only
   from `/dev/null`, a heredoc or a literal here-string, output only to files that open without
   blocking (an existing FIFO or a device other than `/dev/null`, as a stat at Stop shows, does
   not), and only options timeout is known to take (attached `-sCONT` and the abbreviation
@@ -6142,7 +6248,8 @@ session: <words>; seen by the plugin` after its header lines (and after a WORKER
 `status` on a launching session prints a `HISTORY` row per worker it launched with trouble in the
 last day (a blocked or stalled span that began earlier counts whole, from the log's own rows; a
 stopped, gone, crashed or failed ending counts only when it happened in the last day), except one still in
-that trouble (BACKGROUND lists it): the short id from `--local`, the
+that trouble that a BACKGROUND row shows (a worker whose job was removed before its trouble was
+closed has no such row, so its trouble stays under HISTORY): the short id from `--local`, the
 worker's session alias at the default level; `--json` gains `history` (`short` from `--local`,
 `session_id` at `--raw`). A worker launched by a session without the plugin, or before this build,
 has no rows: a stated limit.
@@ -8640,7 +8747,7 @@ later events go positional).
 
 ### 8.1 Package
 
-`pyproject.toml`: name `agent-postmortem`, version `0.6.2`, console scripts
+`pyproject.toml`: name `agent-postmortem`, version `0.6.3`, console scripts
 `agent-postmortem` and `postmortem`, `requires-python >= 3.11`, no runtime
 dependencies, `[project.optional-dependencies].dev = ["pytest>=8",
 "ruff>=0.6"]`, classifiers, URLs (Homepage, Issues, Changelog). The wheel
@@ -8655,7 +8762,7 @@ checkout also ships `agent_postmortem/_build_info.json` (`branch`, short `commit
 printed, for a wheel built from the sdist (the release workflow's `uv build`, where there is no
 git), from the commit tagged `v<version>`, or for an editable install; a malformed stamp is
 ignored. The package version, the plugin manifest and `hook capabilities` stay the plain
-release version (`0.6.2`): run.sh compares `hook
+release version (`0.6.3`): run.sh compares `hook
 capabilities` with the manifest of the INSTALLED plugin copy and reinstalls a bundled CLI that
 differs (4.14.11), so a version that moved ahead of the cached manifest would have the bundled
 CLI replaced by the release from PyPI. `tests/test_build_identity.py`.

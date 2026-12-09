@@ -241,14 +241,14 @@ def test_an_output_that_cannot_be_read_is_checked_again(tmp_path, monkeypatch):
     log.write_text("step 1\n")
     stamp = time.time() - 60
     os.utime(log, (stamp, stamp))
-    real_open = type(log).open
+    real_open = os.open
 
-    def denied(self, *args, **kwargs):
-        if self == log:
+    def denied(path, *args, **kwargs):
+        if os.fspath(path) == str(log):
             raise PermissionError("no read")
-        return real_open(self, *args, **kwargs)
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(type(log), "open", denied)
+    monkeypatch.setattr(os, "open", denied)
     shell = {"ts": time.time() - 40 * 60, "outputs": [str(log)]}
     state = stalls.command_state("b00000001", shell, time.time())
     assert state["recheck_seconds"] == 60.0
@@ -402,6 +402,10 @@ def test_the_plain_line_says_it_may_be_waiting_on_purpose(tmp_path, monkeypatch,
         pytest.param("sleep 1 2; x", None, id="two words"),
         pytest.param("caffeinate -i ./wait.sh", None, id="a script"),
         pytest.param("caffeinate -t 60 sleep 900", None, id="caffeinate's own timer"),
+        pytest.param("caffeinate -it 600; make", 600, id="caffeinate's own timer first"),
+        pytest.param("caffeinate -s -i -t 43200 && make", 43200, id="its timer, flags apart"),
+        pytest.param("caffeinate -t600 ./build.sh", None, id="timer then a command word"),
+        pytest.param("caffeinate -t 0; make", None, id="timer of zero"),
         pytest.param("", None, id="nothing"),
     ],
 )
@@ -452,7 +456,7 @@ def test_extensionless_shebang_script_uses_first_program_not_script_argument(tmp
     assert WAIT_WORDS in text, text
 
 
-@pytest.mark.parametrize("command", ["caffeinate", "caffeinate -dims", "caffeinate -i -t 7200"])
+@pytest.mark.parametrize("command", ["caffeinate", "caffeinate -dims"])
 def test_bare_caffeinate_gets_wait_words_once(tmp_path, monkeypatch, capsys, command):
     w = Worker(tmp_path, 1900, command)
     text = _hook(monkeypatch, capsys, w)
@@ -508,14 +512,31 @@ def test_wait_words_do_not_override_stdin(tmp_path, monkeypatch, capsys):
     assert "waits on stdin" in _hook(monkeypatch, capsys, w)
 
 
-@pytest.mark.parametrize("command", ["caffeinate -i -t7200", "caffeinate -w123",
-                                       "caffeinate -dimst7200", "caffeinate -it 7200 -w123"])
+@pytest.mark.parametrize("command", ["caffeinate -w123", "caffeinate -it 7200 -w123"])
 def test_bare_caffeinate_attached_and_bundled_values_get_wait_words_once(tmp_path, monkeypatch,
                                                                         capsys, command):
     w = Worker(tmp_path, 1900, command)
     text = _hook(monkeypatch, capsys, w)
     assert "built to wait (caffeinate), so that may be fine" in text, text
     assert _hook(monkeypatch, capsys, w) == ""
+
+
+@pytest.mark.parametrize("command,seconds", [
+    ("caffeinate -s -i -t 43200", 43200), ("caffeinate -i -t7200", 7200),
+    ("caffeinate -dimst7200", 7200), ("caffeinate -it 600", 600), ("/usr/bin/caffeinate -t 5", 5)])
+def test_caffeinate_with_a_timer_is_a_timer(command, seconds):
+    assert commands.is_timer(command) and commands.quiet_by_design(command)
+    assert commands.is_timer(command + "; echo done")
+    assert commands.leading_sleep_seconds(command + "; make") == seconds
+
+
+@pytest.mark.parametrize("command", ["caffeinate -t 0", "caffeinate -w 123", "caffeinate -t abc",
+                                       "caffeinate -x -t 5", "caffeinate -t 5 -w 9", "caffeinate",
+                                       "caffeinate -i", "caffeinate -t", "caffeinate -t 5 run-it",
+                                       "caffeinate -t 1.5"])
+def test_caffeinate_without_a_usable_timer_is_no_timer(command):
+    assert not commands.is_timer(command) and not commands.quiet_by_design(command)
+    assert commands.leading_sleep_seconds(command + "; make") is None
 
 
 @pytest.mark.parametrize("command", ["caffeinate -i -t7200 sleep 10", "caffeinate -w123 run-work",
@@ -621,3 +642,22 @@ def test_a_delayed_command_notice_copy_preserves_the_original_end_time(early):
     assert facts.shells[TASK]["end"] == "failed"
     assert facts.shells[TASK]["low_memory"] is False
     assert facts.shells[TASK]["end_ts"] == pytest.approx(copied.timestamp(), abs=1)
+
+
+@pytest.mark.parametrize("command", [
+    "ssh -N -o ExitOnForwardFailure=yes -L 8080:localhost:80 host", "ssh -fN host",
+    "ssh -NT -L 8080:localhost:80 host", "ssh -fNT host", "autossh -M 0 -N -L 1:a:2 host",
+    "caffeinate -i ssh -N host", "nohup ssh -N host", "/usr/bin/ssh -N -p 22 user@host",
+    "ssh -N -oStrictHostKeyChecking=no host", "ssh -N host > /tmp/t.log 2>&1",
+    "ssh -N -- host", "ssh -N host ls", "nohup caffeinate -s ssh -N host"])
+def test_an_ssh_tunnel_is_quiet_by_design(command):
+    assert commands.quiet_by_design(command) is True
+
+
+@pytest.mark.parametrize("command", [
+    "ssh host", "ssh -o N host", "ssh -L N host", "ssh host -N", "ssh -oN host", "ssh -LN host",
+    "ssh -i key host", "ssh -N host; echo done", "scp -N a b", "ssh", "ssh -N $H",
+    "echo ssh -N host", "autossh -N host && x", "ssh -M host", "caffeinate -i ssh host",
+    "ssh -N host | tee x", "ssh -N", "ssh -- -N host"])
+def test_other_ssh_commands_are_not_quiet_by_design(command):
+    assert commands.quiet_by_design(command) is False

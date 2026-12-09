@@ -2448,7 +2448,7 @@ def _worker_stall(follower, check: _WorkerCheck, now: float, started: float,
     if main is None:
         return
     live_kinds = stalls.live_sessions(
-        inventory if inventory is not None else projects_root.parent / "sessions")
+        inventory if inventory is not None else projects_root.parent / "sessions") or {}
     waiting = None
     if live_kinds.get(session_id) == "bg":  # a person is at an interactive one
         if workers.idle_on_mcp_task(data):

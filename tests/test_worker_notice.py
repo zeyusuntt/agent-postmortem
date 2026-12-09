@@ -638,14 +638,8 @@ def _with_a_stall(m: Manager, tmp_path, monkeypatch) -> None:
         "task_ids": ["b00000001"]})
 
 
-@pytest.mark.parametrize("idle_minutes,output_age,expected", [
-    pytest.param(31, None, True, id="silent-at-31m"),
-    pytest.param(29, None, False, id="not-yet-30m"),
-    pytest.param(31, 60, False, id="output-written-1m-ago"),
-])
-def test_manager_notice_for_timeout_backgrounded_bash(
-        tmp_path, monkeypatch, capsys, idle_minutes, output_age, expected):
-    """Claude Code 2.1.318's timeout result, through the real manager hook and stall read."""
+def _silent_command_manager(tmp_path, idle_minutes, output_age=None):
+    """A manager whose worker sits idle on a backgrounded command that writes nothing."""
     idle = idle_minutes * 60
     m = Manager(tmp_path, launched_ago=idle + 180)
     m.launched(ago=idle + 180)
@@ -681,6 +675,18 @@ def test_manager_notice_for_timeout_backgrounded_bash(
     (sessions / f"{os.getpid()}.json").write_text(json.dumps(
         {"pid": os.getpid(), "sessionId": session_id, "kind": "bg"}), encoding="utf-8")
 
+    return m
+
+
+@pytest.mark.parametrize("idle_minutes,output_age,expected", [
+    pytest.param(31, None, True, id="silent-at-31m"),
+    pytest.param(29, None, False, id="not-yet-30m"),
+    pytest.param(31, 60, False, id="output-written-1m-ago"),
+])
+def test_manager_notice_for_timeout_backgrounded_bash(
+        tmp_path, monkeypatch, capsys, idle_minutes, output_age, expected):
+    """Claude Code 2.1.318's timeout result, through the real manager hook and stall read."""
+    m = _silent_command_manager(tmp_path, idle_minutes, output_age)
     text = _hook(monkeypatch, capsys, m)
     if expected:
         assert text == (
@@ -692,6 +698,17 @@ def test_manager_notice_for_timeout_backgrounded_bash(
         assert _hook(monkeypatch, capsys, m) == ""
     else:
         assert text == ""
+
+
+def test_a_stalled_worker_is_listed_once_not_again_under_history(tmp_path, monkeypatch, capsys):
+    from agent_postmortem.cli import main
+
+    m = _silent_command_manager(tmp_path, 31)
+    assert "idle 31m" in _hook(monkeypatch, capsys, m)  # the hook logs the stall to the events log
+    assert main(["status", str(m.main), "--local"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("STALLED") == 1, out
+    assert "HISTORY" not in out, out
 
 
 def test_a_worker_idle_on_a_silent_command_is_told_once(tmp_path, monkeypatch, capsys):

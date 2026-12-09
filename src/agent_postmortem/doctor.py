@@ -379,9 +379,14 @@ def _check_session(session: Path | None, folder: Path | None) -> list[dict]:
         return [_check("this session", INFO, "no session named, so nothing here looks at one: run "
                                              "this inside a session, or pass --session")]
     kinds = stalls.live_sessions(stalls.default_sessions_root(session))
-    kind = kinds.get(session.stem)
+    kind = kinds.get(session.stem) if kinds is not None else None
     words = {"bg": "a live background session", "interactive": "a live interactive session"}
-    rows = [_check("this session", OK, words.get(kind, "found; no live process names it now"))]
+    if kinds is None:
+        rows = [_check("this session", INFO, "found; the sessions folder cannot be read, so "
+                                             "whether a live process names it is not told")]
+    else:
+        rows = [_check("this session", OK,
+                       words.get(kind, "found; no live process names it now"))]
     if folder is not None:
         try:
             changed = (folder / "hooks" / "hooks.json").stat().st_mtime
@@ -519,7 +524,7 @@ def _check_native(root: Path) -> list[dict]:
     compared = 0
     differing: list[str] = []
     missing = unknown = 0
-    live_kinds = stalls.live_sessions(_config_dir() / "sessions")
+    live_kinds = stalls.live_sessions(_config_dir() / "sessions") or {}
     for short, word in rows:
         reading, why = _job_reading(jobs_root, short, word, now, live_kinds)
         if reading == "skip":

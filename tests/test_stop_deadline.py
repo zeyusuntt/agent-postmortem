@@ -165,6 +165,8 @@ def test_the_request_joined_with_a_unit_finding_stays_within_400_characters(
         pytest.param("timeout -s CONT -k 5 60 run-it", False, id="a kill-after that ends it"),
         pytest.param("timeout --signal=KILL 60 run-it", False, id="KILL ends it"),
         pytest.param("timeout -s TERM 60 run-it", False, id="TERM ends it"),
+        pytest.param("timeout -s 9 60 run-it", False, id="numeric 9 is KILL: bounded"),
+        pytest.param("timeout -s 15 60 run-it", True, id="numeric signals other than 9 are not read"),
     ],
 )
 def test_round_two_bounded_shapes(tmp_path, monkeypatch, capsys, command, asked):

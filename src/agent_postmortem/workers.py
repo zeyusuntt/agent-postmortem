@@ -241,11 +241,13 @@ def _transcript_tail(projects_root, data: dict, *, metadata: dict | None = None)
         info = os.stat(found[0])
         if not stat.S_ISREG(info.st_mode):
             return b""  # a FIFO with no writer would hold the open for ever
+        got = read_regular_range(found[0], max(0, info.st_size - _RESTART_TAIL_BYTES),
+                                 _RESTART_TAIL_BYTES)
+        if got is None:
+            return b""
         if metadata is not None:
             metadata["mtime"] = info.st_mtime
-        with found[0].open("rb") as handle:
-            handle.seek(max(0, info.st_size - _RESTART_TAIL_BYTES))
-            return handle.read(_RESTART_TAIL_BYTES)
+        return got[0]
     except OSError:
         return b""
 
@@ -384,18 +386,102 @@ def loads_bounded(raw: bytes | str) -> object:
     return json.loads(text)
 
 
+def _open_regular(path: str | os.PathLike) -> tuple[int, os.stat_result] | None:
+    """A read-only descriptor and its fstat for a regular file, or None: missing, unreadable, or
+    not a regular file. The open does not block and the check is on the open descriptor, so a pipe
+    swapped in after any earlier look at the path never holds a read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return None
+    return fd, st
+
+
+def read_regular_range(path: str | os.PathLike, offset: int, length: int | None
+                       ) -> tuple[bytes, os.stat_result] | None:
+    """Up to `length` bytes from `offset` of a regular file (to its end when `length` is None),
+    with the descriptor's stat, or None when the file cannot be opened or is not a regular file
+    (docs/DESIGN.md 4.14.5). A read error after the open is an OSError for the caller."""
+    opened = _open_regular(path)
+    if opened is None:
+        return None
+    fd, st = opened
+    try:
+        os.lseek(fd, offset, os.SEEK_SET)
+        parts: list[bytes] = []
+        left = length
+        while left is None or left > 0:
+            part = os.read(fd, 1 << 20 if left is None else min(left, 1 << 20))
+            if not part:
+                break
+            parts.append(part)
+            if left is not None:
+                left -= len(part)
+        return b"".join(parts), st
+    finally:
+        os.close(fd)
+
+
+def read_regular_bytes(path: str | os.PathLike, limit: int) -> bytes | None:
+    """The bytes of a regular file of at most `limit` bytes, or None: missing, unreadable, not a
+    regular file, or larger."""
+    opened = _open_regular(path)
+    if opened is None:
+        return None
+    fd, st = opened
+    try:
+        if st.st_size > limit:
+            return None
+        raw = os.read(fd, limit + 1)
+        return raw if len(raw) <= limit else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def iter_regular_lines(path: str | os.PathLike):
+    """The lines (bytes, newline kept) of a regular file; nothing for any other kind of file. An
+    OSError on the open or a read reaches the caller."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        rest = b""
+        while True:
+            part = os.read(fd, 1 << 20)
+            if not part:
+                break
+            rest += part
+            *lines, rest = rest.split(b"\n")
+            for line in lines:
+                yield line + b"\n"
+        if rest:
+            yield rest
+    finally:
+        os.close(fd)
+
+
 def read_job(path: str) -> dict | None:
     """A job file as a dict, or None: missing, over 1 MB, unreadable, not a regular file (a pipe
     with no writer never answers), nested too deep, or not a JSON object."""
+    raw = read_regular_bytes(path, _JOB_FILE_BYTES)
+    if raw is None:
+        return None
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            return None
-        with Path(path).open("rb") as handle:
-            raw = handle.read(_JOB_FILE_BYTES + 1)
-        if len(raw) > _JOB_FILE_BYTES:
-            return None
         data = loads_bounded(raw)
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 

@@ -39,10 +39,10 @@ def manager(main_path: Path, *, inventory=None) -> dict | None:
         return None
     for path in files:
         try:
-            info = path.stat()
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            raw = workers.read_regular_bytes(path, 65536)
+            if raw is None:
                 continue
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict) or data.get("sessionId") != main_path.stem:
                 continue
             pid = data.get("pid")
@@ -277,9 +277,10 @@ def _read(projects: Path, short: str, cursor: dict, own: dict, history: list[str
             cursor.pop("due", None)
             cursor.pop("end", None)
             cursor.pop("success", None)
-        with found[0].open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(READ_BYTES)
+        got = workers.read_regular_range(found[0], offset, READ_BYTES)
+        if got is None:
+            return False
+        chunk = got[0]
     except OSError:
         return False
     end = chunk.rfind(b"\n") + 1

@@ -68,11 +68,12 @@ def transcript_version(main_path: str) -> tuple[int, ...] | None:
     """The Claude Code version the transcript's last entry that has one records, or None."""
     try:
         size = os.stat(main_path).st_size
-        with Path(main_path).open("rb") as handle:
-            handle.seek(max(0, size - _VERSION_TAIL))
-            tail = handle.read(_VERSION_TAIL)
+        opened = workers.read_regular_range(main_path, max(0, size - _VERSION_TAIL), _VERSION_TAIL)
     except OSError:
         return None
+    if opened is None:
+        return None
+    tail = opened[0]
     for raw in reversed(tail.split(b"\n")):
         if b'"version"' not in raw:
             continue
@@ -122,7 +123,7 @@ class _Watch:
         self.recheck_at: float | None = None
         self.stall_turn = gate.get("stall_turn") if isinstance(gate.get("stall_turn"), int) else 0
         self.lost = False
-        kinds = stalls.live_sessions(stalls.default_sessions_root(main_path))
+        kinds = stalls.live_sessions(stalls.default_sessions_root(main_path)) or {}
         self.background_session = kinds.get(main_path.stem) == "bg"
 
     def _size(self) -> int:
@@ -156,11 +157,12 @@ class _Watch:
         if size <= self.offset:
             return False
         try:
-            with self.main_path.open("rb") as handle:
-                handle.seek(self.offset)
-                appended = handle.read(size - self.offset)
+            opened = workers.read_regular_range(self.main_path, self.offset, size - self.offset)
         except OSError:
             return False
+        if opened is None:
+            return False
+        appended = opened[0]
         end = appended.rfind(b"\n")
         if end < 0:
             return False
