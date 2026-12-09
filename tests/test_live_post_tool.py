@@ -462,13 +462,35 @@ def _fault_scale(tmp_path, main_path: Path) -> _Timings:
     return _time_nothing_new_calls(tmp_path / "scale", main_path, pairs=3)
 
 
+def _call_fault_delay(scale: _Timings) -> float:
+    """How long the planted fault makes the hook's CLI wait: 3 quiet bare starts, and at least
+    0.5 s. The budget blames the call when it costs 2 bare starts through run.sh as timed, so the
+    fault must outweigh a bare start even while run.sh is slow on a noisy runner (0.6.3 CI: up to
+    122 ms against a 10 ms direct start)."""
+    return max(3 * statistics.median(scale.bare), 0.5)
+
+
 def test_the_ci_budget_fails_a_call_that_got_slower_through_run_sh(tmp_path):
     # review: the timing harness itself must see the call alone get slower (the hook's CLI alone
     # waits 3 bare starts), not just the comparator on numbers
     main_path = _session(tmp_path)
     _running_background_agent(main_path, aid(95))
-    delay = 3 * statistics.median(_fault_scale(tmp_path, main_path).bare)
-    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=3, hook_delay=delay)
+    delay = _call_fault_delay(_fault_scale(tmp_path, main_path))
+    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, hook_delay=delay)
+    failure = _ci_budget_failure(timings.hook, timings.bare, timings.direct)
+    assert failure is not None and failure.startswith("the call:"), failure
+
+
+def test_a_slow_call_is_blamed_even_while_run_sh_is_slow_on_a_noisy_runner(tmp_path):
+    # 0.6.3 CI (ubuntu 3.14): the bare start through run.sh took 33 to 122 ms against a 10 ms
+    # direct start, so a planted call of 3 quiet bare starts no longer cost 2 bare starts through
+    # the slow run.sh, and the budget blamed run.sh. Here run.sh is 200 ms slower during the timed
+    # run, as on that runner; the planted call must still be the one blamed
+    main_path = _session(tmp_path)
+    _running_background_agent(main_path, aid(95))
+    delay = _call_fault_delay(_fault_scale(tmp_path, main_path))
+    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, hook_delay=delay,
+                                      run_sh_delay=0.2)
     failure = _ci_budget_failure(timings.hook, timings.bare, timings.direct)
     assert failure is not None and failure.startswith("the call:"), failure
 
@@ -479,7 +501,7 @@ def test_the_ci_budget_fails_a_run_sh_that_got_slower(tmp_path):
     main_path = _session(tmp_path)
     _running_background_agent(main_path, aid(95))
     delay = 12 * statistics.median(_fault_scale(tmp_path, main_path).direct)
-    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=3, run_sh_delay=delay)
+    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, run_sh_delay=delay)
     failure = _ci_budget_failure(timings.hook, timings.bare, timings.direct)
     assert failure is not None and failure.startswith("run.sh:"), failure
 
