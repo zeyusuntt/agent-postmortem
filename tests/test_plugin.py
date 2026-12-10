@@ -829,9 +829,9 @@ def test_run_sh_handles_a_plugin_data_path_with_spaces(tmp_path):
 
 def test_run_sh_concurrent_hint_gate_prints_at_most_once(tmp_path):
     """Several `check` invocations racing the missing-CLI hint's
-    once-a-day marker must never all see it as due at once: the mkdir
-    lock (docs/DESIGN.md 7.2's D5) means only whichever one wins the race
-    ever prints it."""
+    once-a-day marker must never all see it as due at once: the day's
+    marker is created exclusively (docs/DESIGN.md 7.2's D5), so only
+    whichever one wins the race ever prints it."""
     plugin_data = tmp_path / "plugin-data"
     env = {
         "PATH": SAFE_SYSTEM_PATH,
@@ -854,6 +854,95 @@ def test_run_sh_concurrent_hint_gate_prints_at_most_once(tmp_path):
 
     hints = [out for out in outputs if "CLI not found" in out]
     assert len(hints) == 1, outputs
+
+
+# 0.6.3 CI (ubuntu 3.14) once printed the hint from 2 of the 8 calls above. Under the lock the gate
+# could repeat it only by failing open: a marker age check that could not run (find not started)
+# read as "over a day old", or a lock that did not exclude. The claim is now the exclusive creation
+# of the day's marker, cli-missing-hint.<local date>, with no age check and no lock.
+
+
+def _barrier_wrapper(wrappers: Path, name: str, barrier: Path, *, when: str, then: str) -> None:
+    """A `name` on PATH that, for arguments matching the case pattern `when`, waits until 8 callers
+    have arrived (5 s at most) and then runs `then`; any other call runs the real program. Callers
+    leave within a few milliseconds of each other, not at once: these tests sample the race, while
+    exclusivity itself rests on noclobber's exclusive create."""
+    real = shutil.which(name, path=SAFE_SYSTEM_PATH)
+    assert real, name
+    _write_fake_cli(wrappers, name, f"""#!/bin/sh
+case "$*" in
+  {when})
+    : > "{barrier}/$$"
+    n=0
+    while [ "$(ls "{barrier}" | wc -l)" -lt 8 ] && [ $n -lt 2500 ]; do sleep 0.002; n=$((n + 1)); done
+    {then} ;;
+esac
+exec "{real}" "$@"
+""")
+
+
+def _eight_concurrent_checks(plugin_data: Path, wrappers: Path, tz: str = "UTC0") -> list[str]:
+    # a fixed zone, so a test can name the local dates run.sh will use
+    env = {"PATH": f"{wrappers}:{SAFE_SYSTEM_PATH}", "CLAUDE_PLUGIN_DATA": str(plugin_data),
+           "HOME": str(plugin_data), "TZ": tz}
+    procs = [subprocess.Popen(["bash", str(RUN_SH), "check"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+             for _ in range(8)]
+    outputs = []
+    for proc in procs:
+        out, err = proc.communicate(input="{}", timeout=30)
+        assert proc.returncode == 0 and err == "", err
+        outputs.append(out)
+    return [out for out in outputs if "CLI not found" in out]
+
+
+def test_the_missing_cli_hint_is_not_repeated_when_find_cannot_run(tmp_path):
+    wrappers = tmp_path / "wrappers"
+    _write_fake_cli(wrappers, "find", "#!/bin/sh\nexit 1\n")
+    plugin_data = tmp_path / "plugin-data"
+
+    first = _run_run_sh("check", path_entries=[str(wrappers)], plugin_data=plugin_data)
+    second = _run_run_sh("check", path_entries=[str(wrappers)], plugin_data=plugin_data)
+
+    assert "CLI not found" in first.stdout, first
+    assert second.returncode == 0 and second.stdout == "", second
+
+
+def test_an_earlier_days_hint_is_claimed_again_by_one_of_eight_calls_released_together(tmp_path):
+    # all 8 calls read the date within milliseconds, with a marker three days old and a 0.6.2-style
+    # undated one in place; one call shows the hint and clears both (no time zone is on that day any
+    # more). The calls run in the zone UTC0, so their local dates are UTC dates
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    three_days_ago = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 3 * 86400))
+    old_markers = [plugin_data / f"cli-missing-hint.{three_days_ago}", plugin_data / "cli-missing-hint"]
+    two_days_ago = time.time() - 2 * 86400
+    for marker in old_markers:
+        marker.write_text("")
+        os.utime(marker, (two_days_ago, two_days_ago))
+    wrappers, barrier = tmp_path / "wrappers", tmp_path / "barrier"
+    barrier.mkdir()
+    _barrier_wrapper(wrappers, "date", barrier, when="+%Y-%m-%d", then=":")
+
+    hints = _eight_concurrent_checks(plugin_data, wrappers)
+
+    assert len(list(barrier.iterdir())) == 8, "not every call read the date"
+    assert len(hints) == 1, hints
+    today = sorted(p.name for p in plugin_data.iterdir() if p.name.startswith("cli-missing-hint"))
+    assert today == [f"cli-missing-hint.{time.strftime('%Y-%m-%d', time.gmtime())}"], today
+
+
+def test_a_first_hint_is_claimed_by_one_of_eight_calls_released_together(tmp_path):
+    # all 8 calls read the date within milliseconds, with no marker yet
+    plugin_data = tmp_path / "plugin-data"
+    wrappers, barrier = tmp_path / "wrappers", tmp_path / "barrier"
+    barrier.mkdir()
+    _barrier_wrapper(wrappers, "date", barrier, when="+%Y-%m-%d", then=":")
+
+    hints = _eight_concurrent_checks(plugin_data, wrappers)
+
+    assert len(list(barrier.iterdir())) == 8, "not every call read the date"
+    assert len(hints) == 1, hints
 
 
 # --- real `uv tool install`: docs/DESIGN.md 7.1/7.3's D1 --------------------
@@ -1202,3 +1291,211 @@ def test_a_large_answer_passes_through_whole_and_in_time(tmp_path):
 
     assert result.returncode == 0 and result.stdout == answer + "\n", result.stdout[:200]
     assert took < 3.0, f"{took:.1f} s"
+
+
+def _local_date(tz: str) -> str:
+    return subprocess.run(["date", "+%Y-%m-%d"], env={"TZ": tz, "PATH": SAFE_SYSTEM_PATH},
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_the_daily_notice_follows_the_local_calendar_date(tmp_path):
+    # the day is the machine's local date, so a notice comes back after local midnight rather than
+    # UTC's (16:00 in US Pacific). Two POSIX zones 26 hours apart (UTC-12 and UTC+14; no zoneinfo
+    # needed) always have different dates: moving the machine from one to the other is a new local
+    # day, so the notice comes once more there and then not again that day. The UTC-12 day's marker
+    # stays: that day is not over everywhere yet
+    west, east = "AAA+12", "BBB-14"
+    dates = {tz: _local_date(tz) for tz in (west, east)}
+    assert dates[west] != dates[east], dates
+    plugin_data = tmp_path / "plugin-data"
+
+    def check(tz: str) -> str:
+        result = _run_run_sh("check", path_entries=[], plugin_data=plugin_data, extra_env={"TZ": tz})
+        assert result.returncode == 0 and result.stderr == "", result
+        return result.stdout
+
+    assert "CLI not found" in check(west)
+    assert check(west) == ""
+    assert "CLI not found" in check(east)
+    assert check(east) == ""
+    markers = sorted(p.name for p in plugin_data.iterdir() if p.name.startswith("cli-missing-hint"))
+    assert markers == sorted(f"cli-missing-hint.{dates[tz]}" for tz in (west, east)), markers
+
+
+def test_a_call_whose_date_is_earlier_than_a_claimed_day_stays_silent(tmp_path):
+    # review 0.6.3: a claim removed every other day's marker, so sessions in two time zones (or a
+    # clock stepped back over midnight) reopened each other's day and showed the notice every call
+    west, east = "AAA+12", "BBB-14"
+    plugin_data = tmp_path / "plugin-data"
+    shown = []
+    for tz in (east, west, east, west, east, west):
+        result = _run_run_sh("check", path_entries=[], plugin_data=plugin_data, extra_env={"TZ": tz})
+        assert result.returncode == 0 and result.stderr == "", result
+        shown.append("CLI not found" in result.stdout)
+    assert shown == [True, False, False, False, False, False], shown
+
+
+def test_a_date_that_cannot_be_read_never_shows_the_notice_again(tmp_path):
+    # review 0.6.3: a call whose `date` failed claimed the undated name and removed the day's
+    # marker, so a date that failed every second call showed the notice every call
+    wrappers = tmp_path / "wrappers"
+    counter = tmp_path / "date-calls"
+    real = shutil.which("date", path=SAFE_SYSTEM_PATH)
+    _write_fake_cli(wrappers, "date", f"""#!/bin/sh
+n=$(($(cat "{counter}" 2>/dev/null || echo 0) + 1)); echo $n > "{counter}"
+[ $((n % 2)) -eq 0 ] && exit 1
+exec "{real}" "$@"
+""")
+    plugin_data = tmp_path / "plugin-data"
+    outputs = [_run_run_sh("check", path_entries=[str(wrappers)], plugin_data=plugin_data).stdout
+               for _ in range(6)]
+    assert int(counter.read_text()) == 6, "every call read the date"
+    assert sum("CLI not found" in out for out in outputs) == 1, outputs
+    assert not (plugin_data / "cli-missing-hint.").exists()
+
+
+def test_a_lock_in_a_data_dir_with_spaces_is_released(tmp_path):
+    # review 0.6.3: the held locks were one space-separated string, so a data dir with a space in
+    # its path (a home folder with one) kept the install lock for ever: the install never retried
+    wrappers = tmp_path / "wrappers"
+    _write_fake_cli(wrappers, "uv", "#!/bin/sh\nexit 1\n")  # the install fails
+    plugin_data = tmp_path / "plugin data with spaces"
+
+    result = _run_run_sh("session-start", path_entries=[str(wrappers)], plugin_data=plugin_data,
+                         stdin='{"source": "startup"}')
+
+    assert result.returncode == 0 and "CLI not found" in result.stdout, result
+    assert (plugin_data / "install.log").exists(), "the install never ran"
+    assert not (plugin_data / "install.lock").exists()
+
+
+def test_the_detached_session_start_work_never_releases_the_main_shells_locks(tmp_path):
+    # review 0.6.3: with no CLI at session start the first install takes install.lock, the installed
+    # CLI then resolves, and the script forks the detached work while it still holds that lock. The
+    # detached work inherited it and removed it again when it ended, after another hook could have
+    # taken it (a second `uv tool install` into the same directory)
+    wrappers = tmp_path / "wrappers"
+    _write_fake_cli(wrappers, "uv", _FAKE_UV_INSTALLS_A_WORKING_CLI)
+    swept = tmp_path / "swept"
+    real_find = shutil.which("find", path=SAFE_SYSTEM_PATH)
+    # the detached work's sweep, slowed down so it outlives run.sh
+    _write_fake_cli(wrappers, "find", f"""#!/bin/sh
+case "$*" in *".run.*"*) sleep 1; "{real_find}" "$@"; : > "{swept}"; exit 0 ;; esac
+exec "{real_find}" "$@"
+""")
+    plugin_data = tmp_path / "plugin-data"
+
+    result = _run_run_sh("session-start", path_entries=[str(wrappers)], plugin_data=plugin_data,
+                         stdin='{"source": "startup"}')
+
+    assert result.returncode == 0 and "post-install" in result.stdout, result
+    another_hooks = plugin_data / "install.lock"
+    another_hooks.mkdir()  # run.sh has let go of it; another hook now holds it
+    assert _wait_for(swept.exists, 10), "the detached work never swept"
+    time.sleep(0.5)  # its EXIT trap runs right after the sweep and a failed try for the lock
+    assert another_hooks.is_dir()
+
+
+@pytest.mark.parametrize("case", ["daily-notice", "scratch-name"])
+def test_run_sh_exits_0_in_posix_mode_when_an_exclusive_create_loses(tmp_path, case):
+    # review 0.6.3: `: >file` under noclobber fails on a file that exists, and `:` is a special
+    # builtin, so in POSIX mode (POSIXLY_CORRECT set) bash 5 exited 1 there instead of moving on
+    plugin_data = tmp_path / "plugin-data"
+    env = {"POSIXLY_CORRECT": "1"}
+    if case == "daily-notice":
+        first = _run_run_sh("check", path_entries=[], plugin_data=plugin_data, extra_env=env)
+        second = _run_run_sh("check", path_entries=[], plugin_data=plugin_data, extra_env=env)
+        assert first.returncode == 0 and "CLI not found" in first.stdout, first
+        assert second.returncode == 0 and second.stdout == "", second
+    else:
+        plugin_data.mkdir()
+        _bundled_cli(plugin_data)
+        launcher = (f'for n in 1 2 3; do printf STALE > "{plugin_data}/.run.$$.$n"; done\n'
+                    f'exec bash "{RUN_SH}" post-tool\n')
+        result = subprocess.run(["bash", "-c", launcher], input="fresh\n", capture_output=True,
+                                text=True, timeout=30,
+                                env={"PATH": SAFE_SYSTEM_PATH, "CLAUDE_PLUGIN_DATA": str(plugin_data),
+                                     "HOME": str(plugin_data), **env})
+        assert result.returncode == 0 and json.loads(result.stdout) == {"systemMessage": "fresh"}, result
+
+
+
+def test_a_marker_dated_beyond_any_time_zone_does_not_silence_the_notice(tmp_path):
+    # review 0.6.3: a marker for a later day silenced the notice until that day, and a clock that once
+    # ran years ahead could leave one. A later marker counts only up to the latest date anywhere on
+    # Earth now (UTC+14); one beyond that is removed
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    bogus = plugin_data / "cli-missing-hint.2099-01-01"
+    bogus.write_text("")
+
+    first = _run_run_sh("check", path_entries=[], plugin_data=plugin_data)
+    second = _run_run_sh("check", path_entries=[], plugin_data=plugin_data)
+
+    assert first.returncode == 0 and "CLI not found" in first.stdout, first
+    assert second.returncode == 0 and second.stdout == "", second
+    assert not bogus.exists()
+
+
+def test_the_days_marker_is_created_exclusively(tmp_path):
+    # review 0.6.3: the concurrency tests can only sample the race. A dangling symlink at today's
+    # marker pins the exclusive create: noclobber refuses it, so the call stays silent, where a plain
+    # `>` would follow it, create its target and show the notice
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    target = tmp_path / "elsewhere"
+    (plugin_data / f"cli-missing-hint.{_local_date('UTC0')}").symlink_to(target)
+
+    result = _run_run_sh("check", path_entries=[], plugin_data=plugin_data, extra_env={"TZ": "UTC0"})
+
+    assert result.returncode == 0 and result.stdout == "", result
+    assert not target.exists()
+
+
+def test_a_lock_left_by_a_killed_call_does_not_silence_the_notice(tmp_path):
+    # review 0.6.3: a call killed while it held the notice's lock left it behind, and every later
+    # call skipped the notice for ever. The exclusive claim needs no lock, so the notices take none
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    (plugin_data / "cli-missing-hint.lock").mkdir()
+
+    result = _run_run_sh("check", path_entries=[], plugin_data=plugin_data)
+
+    assert result.returncode == 0 and "CLI not found" in result.stdout, result
+
+
+
+def test_a_later_days_claim_never_reopens_a_day_some_time_zone_is_still_on(tmp_path):
+    # review 0.6.3 round 3: with no lock, a call for a later date (past midnight, or in another zone)
+    # removed the earlier day's marker between another call's scan and its create, so two calls with
+    # the same date both showed the notice. An earlier day's marker now goes only once no time zone
+    # is on that day any more (before the date at UTC-12)
+    west, east = "AAA+12", "BBB-14"
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    (plugin_data / "cli-missing-hint.2099-01-01").write_text("")  # C reads the UTC+14 date mid-scan
+    wrappers, paused, release = tmp_path / "wrappers", tmp_path / "paused", tmp_path / "release"
+    real = shutil.which("date", path=SAFE_SYSTEM_PATH)
+    _write_fake_cli(wrappers, "date", f"""#!/bin/sh
+case "$*" in
+  "+%Y%m%d")
+    : > "{paused}"
+    n=0
+    while [ ! -e "{release}" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n + 1)); done ;;
+esac
+exec "{real}" "$@"
+""")
+    env = {"PATH": f"{wrappers}:{SAFE_SYSTEM_PATH}", "CLAUDE_PLUGIN_DATA": str(plugin_data),
+           "HOME": str(plugin_data), "TZ": west}
+    c = subprocess.Popen(["bash", str(RUN_SH), "check"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+    try:
+        assert _wait_for(paused.exists, 10), "C never reached its scan"
+        b = _run_run_sh("check", path_entries=[], plugin_data=plugin_data, extra_env={"TZ": west})
+        a = _run_run_sh("check", path_entries=[], plugin_data=plugin_data, extra_env={"TZ": east})
+    finally:
+        release.write_text("")
+    out, err = c.communicate(input="{}", timeout=30)
+
+    assert "CLI not found" in b.stdout and "CLI not found" in a.stdout, (b, a)
+    assert c.returncode == 0 and out == "", out  # C read the same date as B

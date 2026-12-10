@@ -26,6 +26,14 @@ silence alarm on `caffeinate -t` timers and `ssh -N` tunnels. Refresh the plugin
 
 ### Fixed
 
+- The plugin's two once-a-day notices (the CLI not found; an older CLI on PATH) are claimed by
+  creating the day's marker exclusively, so concurrent hooks can no longer show one twice. Before,
+  the marker's age came from `find`, and a check that could not run counted as "over a day old".
+  A notice now comes at most once per local calendar day.
+- The notices take no lock any more, so a hook killed at the wrong moment can no longer silence them
+  for ever, and a marker dated past any time zone (a clock that once ran ahead) no longer does either.
+  A plugin data directory with a space in its path (a home folder with one) no longer keeps the
+  install lock for ever, which had stopped the install retry.
 - A FIFO swapped in for a session record, job file, transcript or command output file between the
   check and the open can no longer hold a read for ever, in the readers of `stalls`, `workers`,
   `worker_sends`, `status`, `live`, the sender search, the per-call hook's gate (`hook_gate`) and the

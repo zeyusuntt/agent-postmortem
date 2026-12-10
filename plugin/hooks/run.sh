@@ -106,7 +106,7 @@ _scratch() {
         while [ "$scratch_tries" -lt 20 ]; do
             scratch_tries=$((scratch_tries + 1))
             _SCRATCH_N=$((_SCRATCH_N + 1))
-            if : >"$DATA_DIR/.run.$$.$_SCRATCH_TAG$_SCRATCH_N" 2>/dev/null; then
+            if true 2>/dev/null >"$DATA_DIR/.run.$$.$_SCRATCH_TAG$_SCRATCH_N"; then
                 REPLY="$DATA_DIR/.run.$$.$_SCRATCH_TAG$_SCRATCH_N"
                 break
             fi
@@ -399,18 +399,102 @@ _modified_within_a_day() {
     [ -f "$1" ] && [ -n "$(find "$1" -mtime -1 -print -quit 2>/dev/null)" ]
 }
 
+# True (exit 0) iff this call created file $1 itself: noclobber, so of any number of callers at
+# most one succeeds, whatever any lock does. `true`, not `:`: a failed redirection on a special
+# builtin ends the shell in POSIX mode (POSIXLY_CORRECT), and this one fails whenever $1 exists.
+_create_exclusively() {
+    set -C
+    true 2>/dev/null >"$1"
+    created=$?
+    set +C
+    return "$created"
+}
+
+# docs/DESIGN.md 7.2's D5: true iff this call claims today's turn (the machine's local calendar
+# day, so a notice comes back after local midnight, usually off hours) for the notice whose marker
+# prefix is $1. The claim is the creation of "$1.<local date>", exclusive (noclobber), so of the
+# callers that read the same date at most one wins, with no age check that could fail open (0.6.3
+# CI once showed the missing-CLI notice to 2 of 8 concurrent calls) and no lock that a killed call
+# could leave behind. A caller that finds a marker for its date or a later one stays silent, so a
+# clock set back or a session in another time zone does not reopen a day; a later marker counts
+# only up to the latest date anywhere on Earth now (UTC+14), since one beyond that comes from a
+# clock that ran ahead. A date that cannot be read shows nothing. The winner removes, with one rm,
+# markers beyond that limit, the undated marker of 0.6.2 and earlier, and earlier days' markers
+# only once no time zone is on that day any more (before the date at UTC-12): a call elsewhere may
+# still be about to claim that day, and removing its marker would let it show the notice twice.
+_claim_daily() {
+    today="$(date +%Y-%m-%d 2>/dev/null)"
+    case "$today" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    now="${today//-/}"
+    latest=""
+    stale=()
+    older=()
+    for old in "$1" "$1".*; do
+        [ -e "$old" ] || continue
+        suffix="${old#"$1"}"
+        case "$suffix" in
+            "") stale[${#stale[@]}]="$old" ;;
+            .[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])
+                day="${suffix#.}"
+                day="${day//-/}"
+                [ "$day" -ne "$now" ] || return 1
+                if [ "$day" -lt "$now" ]; then
+                    older[${#older[@]}]="$old"
+                    continue
+                fi
+                if [ "$day" -gt "$now" ]; then
+                    if [ -z "$latest" ]; then
+                        # POSIX zone strings need no zoneinfo: XXX-14 is UTC+14
+                        latest="$(TZ=XXX-14 date +%Y%m%d 2>/dev/null)"
+                        case "$latest" in
+                            [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+                            *) return 1 ;;
+                        esac
+                    fi
+                    [ "$day" -gt "$latest" ] || return 1
+                fi
+                stale[${#stale[@]}]="$old"
+                ;;
+        esac
+    done
+    _create_exclusively "$1.$today" || return 1
+    if [ "${#older[@]}" -gt 0 ]; then
+        # XXX+12 is UTC-12, the earliest date anywhere now
+        earliest="$(TZ=XXX+12 date +%Y%m%d 2>/dev/null)"
+        case "$earliest" in
+            [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+                for old in "${older[@]}"; do
+                    day="${old##*.}"
+                    day="${day//-/}"
+                    if [ "$day" -lt "$earliest" ]; then
+                        stale[${#stale[@]}]="$old"
+                    fi
+                done
+                ;;
+        esac
+    fi
+    if [ "${#stale[@]}" -gt 0 ]; then
+        rm -f "${stale[@]}" 2>/dev/null
+    fi
+    return 0
+}
+
 # docs/DESIGN.md 7.2's D5: an atomic, non-blocking lock via `mkdir` (which
 # either creates the directory or fails, atomically, even across
-# processes sharing a filesystem) so two hooks racing the same
-# once-a-day gate can never both see it as due and both act on it. A
+# processes sharing a filesystem) so two hooks racing the same 24 h
+# install or upgrade gate can never both see it as due and both act on it. A
 # process that loses the race simply skips acting this one time -- there
 # is always a later hook invocation to try again, and blocking/retrying
-# here would risk this hook itself hanging.
-_LOCKS_HELD=""
+# here would risk this hook itself hanging. The held locks are an array: a data dir with a space in
+# its path (a home folder with one) must not split a lock's name.
+_LOCKS_HELD=()
 
 _try_lock() {
     if mkdir "$1" 2>/dev/null; then
-        _LOCKS_HELD="$_LOCKS_HELD $1"
+        _LOCKS_HELD[${#_LOCKS_HELD[@]}]="$1"
         return 0
     fi
     return 1
@@ -419,10 +503,12 @@ _try_lock() {
 # The scratch files go first: a released install lock then means this shell is done with them.
 _release_locks() {
     _remove_scratch
-    for lock_dir in $_LOCKS_HELD; do
-        rmdir "$lock_dir" 2>/dev/null
-    done
-    _LOCKS_HELD=""
+    if [ "${#_LOCKS_HELD[@]}" -gt 0 ]; then
+        for lock_dir in "${_LOCKS_HELD[@]}"; do
+            rmdir "$lock_dir" 2>/dev/null
+        done
+    fi
+    _LOCKS_HELD=()
 }
 trap _release_locks EXIT
 
@@ -432,14 +518,9 @@ trap _release_locks EXIT
 # DESIGN.md 7.2's D6.
 _print_missing_cli_hint_if_due() {
     _ensure_data_dir || return 0
-    _try_lock "$DATA_DIR/cli-missing-hint.lock" || return 0
-    marker="$DATA_DIR/cli-missing-hint"
-    if _modified_within_a_day "$marker"; then
-        return 0
-    fi
+    _claim_daily "$DATA_DIR/cli-missing-hint" || return 0
     printf '{"systemMessage": "agent-postmortem CLI not found; run: uv tool install %s"}\n' \
         "$PYPI_PACKAGE"
-    : >"$marker" 2>/dev/null
 }
 
 _plugin_version() {
@@ -573,14 +654,9 @@ _print_old_cli_hint_if_due() {
         *) return 0 ;; # a probe that timed out says nothing about its age
     esac
     _ensure_data_dir || return 0
-    _try_lock "$DATA_DIR/cli-old-hint.lock" || return 0
-    marker="$DATA_DIR/cli-old-hint"
-    if _modified_within_a_day "$marker"; then
-        return 0
-    fi
+    _claim_daily "$DATA_DIR/cli-old-hint" || return 0
     printf '{"systemMessage": "agent-postmortem on PATH is older than this plugin, so its newer hooks stay silent; run: uv tool upgrade %s"}\n' \
         "$PYPI_PACKAGE"
-    : >"$marker" 2>/dev/null
 }
 
 # ---- main -----------------------------------------------------------------
@@ -675,6 +751,9 @@ _sweep_stale_scratch() {
 if [ "$EVENT" = "session-start" ]; then
     (
         _scratch_subshell u
+        # the main shell can still hold install.lock here (a first install that resolved the CLI);
+        # its locks are its own to release
+        _LOCKS_HELD=()
         trap _release_locks EXIT
         _sweep_stale_scratch
         _maybe_upgrade_bundled

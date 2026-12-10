@@ -6094,7 +6094,7 @@ record that cannot be read still leaves the others named. A caller that needs a 
     (`tests/test_stop_watch.py`, `tests/test_live_plugin.py`).
   - The skew it closes for every hook a release adds (`pre-bash` too): an older CLI on PATH stays
     silent for a hook it does not have, so at a SessionStart with nothing else to say, at most once
-    a day, run.sh says "agent-postmortem on PATH is older than this plugin, so its newer hooks stay
+    a local calendar day, run.sh says "agent-postmortem on PATH is older than this plugin, so its newer hooks stay
     silent; run: uv tool upgrade agent-postmortem". A bundled CLI is upgraded instead (4.14.11).
     A probe that printed nothing says nothing about its age, so it gets no hint.
   - Where the Stop deadline request is retired. Only where the watcher
@@ -8087,7 +8087,7 @@ captured into a shell variable along the way (D10):
    installed. Not on post-tool, prompt-submit or pre-bash: each tool call would
    pay for a CLI that hangs, and the next call catches up. The second try comes out of the call's own
    deadline, so the hook's outer timeout still holds;
-3. otherwise exit 0 with, once per day, `{"systemMessage": "agent-postmortem
+3. otherwise exit 0 with, once per local calendar day, `{"systemMessage": "agent-postmortem
    CLI not found; run: uv tool install agent-postmortem"}`.
    Resolution runs a second time only after the 7.3 install could have run
    (session-start); for any other event it runs once, so a missing or slow
@@ -8125,11 +8125,28 @@ own is never left running as an orphan after run.sh has exited (D4). A
 deadline kill is swallowed into the same silent exit 0 as any other
 non-zero exit or malformed output.
 
-The once-a-day missing-CLI hint and the 24 h install gate each take an
-atomic, non-blocking `mkdir`-based lock under `$DATA_DIR` before
-re-checking freshness (D5): two hooks racing the same gate can never both
-see it as due, and a process that loses the race just skips acting this one
-time rather than blocking. `run.sh` never writes to stderr, `stop-watch`'s message aside, unless
+The 24 h install and upgrade gates take an atomic, non-blocking `mkdir`-based lock under
+`$DATA_DIR` before re-checking freshness (D5): two hooks racing the same gate can never both see
+it as due, and a process that loses the race just skips acting this one time rather than
+blocking. The locks a call holds are kept as an array, so a data dir with a space in its path
+releases them (until 0.6.3 such a lock stayed for ever), and the detached session-start work
+releases only its own. The two daily notices (the missing CLI; an older CLI on PATH) take no lock
+since 0.6.3: each is claimed by creating the day's marker, `cli-missing-hint.<local date>` or
+`cli-old-hint.<local date>` (`date +%Y-%m-%d`), exclusively (noclobber). Of the calls that read
+the same date at most one shows the notice, no age check can fail open, and no lock left by a
+killed call can silence it for ever. A call that finds a marker for its own date or a later one
+stays silent, so a clock set back or a session in another time zone does not reopen a day; a later
+marker counts only up to the latest date anywhere on Earth at that moment (UTC+14), since one
+beyond that comes from a clock that ran ahead, and is removed. A date that cannot be read shows
+nothing. The day is local so that a notice comes back after local midnight, not in the middle of
+a working day (UTC midnight is 16:00 in US Pacific); a time zone change or DST shift that moves the
+local date forward counts as a new day, so a notice can come once more then. The call that claims
+a day removes the undated marker of 0.6.2 and earlier, and an earlier day's marker only once no
+time zone is on that day any more (before the date at UTC-12): a call elsewhere may still be about
+to claim that day, and removing its marker would let it show the notice twice. Until 0.6.3 the
+marker's age came from `find`, and a check that could not run read as "over a day old" (0.6.3 CI
+once showed the missing-CLI notice to 2 of 8 concurrent calls; not reproduced in 4,500 rounds,
+while a lock made not to exclude repeated it in 12 to 88% of rounds). `run.sh` never writes to stderr, `stop-watch`'s message aside, unless
 `AGENT_POSTMORTEM_DEBUG` is set (`exec 2>/dev/null` near the top otherwise,
 before anything is written); every marker/log/install write is gated on
 `mkdir -p "$DATA_DIR"` succeeding first, and when `$DATA_DIR` cannot be
