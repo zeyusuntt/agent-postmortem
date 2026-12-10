@@ -7015,7 +7015,10 @@ escape or a space. `redact.py` holds one scanner; every free-text output
   still found. The scan is not skipped for a text with no literal `/` or `~`
   when the text holds a backslash (an escaped slash is a slash). The attempt to
   parse is bounded by the length of the text, so a hostile run of brackets
-  cannot make it quadratic, and the check that a path precedes a span on its
+  cannot make it quadratic; nesting deeper than the decoder follows ends the
+  attempt, and the rest of the text keeps the free-text path (0.6.3: each try
+  in such a run recursed as deep as the C stack allows on newer Pythons, far
+  past what it was charged), and the check that a path precedes a span on its
   line reads each character of the text at most a bounded number of times (a
   span that follows a path is skipped without a new scan of its line).
 - *Which outputs.* The plain `Redactor.__call__` (evidence lines, diagnostics,

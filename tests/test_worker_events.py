@@ -172,7 +172,7 @@ def test_a_fifo_in_place_of_the_log_does_not_block(tmp_path):
     os.mkfifo(path, 0o600)
     started = time.monotonic()
     events.append([{"t": time.time(), "short": "00000001"}])
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 30  # a blocked open would never return; room for a slow runner
 
 
 def test_a_store_commit_that_fails_logs_the_change_once(tmp_path, monkeypatch, capsys):

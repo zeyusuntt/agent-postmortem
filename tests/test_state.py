@@ -592,7 +592,7 @@ def test_non_contention_flock_error_propagates_immediately_as_state_error(tmp_pa
 
     assert not isinstance(excinfo.value, state.StateLocked)
     assert len(acquire_attempts) == 1  # never retried
-    assert elapsed < 1.0  # never waited out the (5s) timeout
+    assert elapsed < 4.0  # never waited out the (5s) timeout; room for a slow runner
 
 
 # --- real cross-process contention --------------------------------------------

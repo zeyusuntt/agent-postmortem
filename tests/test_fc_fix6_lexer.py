@@ -6,12 +6,11 @@ Every fixture is synthetic.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from agent_postmortem import redact
 from tests.test_fc_fix5_lexer import HIDDEN, LDQ, RDQ, _decoded, _scan
+from tests.timing import LINEAR_GROWTH_BOUND, median_growth
 
 # --- W6-2: the span runs to the end of the line, three stops end it early ---------------------------
 
@@ -93,16 +92,19 @@ def test_fc6_a_registered_hit_starts_a_span_to_the_end_of_the_line():
 
 
 def test_fc6_a_long_line_and_many_stops_stay_linear():
-    started = time.perf_counter()
-    redact_out, _ = _scan("/srv/x " + "w " * 99_999 + "w")
-    assert redact_out.endswith(HIDDEN)
-    out, seen = _scan("; ".join(["/srv/x"] * 20_000))
-    # F fix 7 (W7-1, R1): no early stop, so the 20 000 paths are one span to the end of the line
-    assert len(seen) == 1
-    assert out == f"<P>{HIDDEN}"
-    out, _ = _scan(" ".join(["/srv/x"] * 20_000))
-    assert out == f"<P>{HIDDEN}"
-    assert time.perf_counter() - started < 5.0
+    # timed at a quarter of the sizes and at all of them (0.6.3: a fixed 5 s, now a growth ratio)
+    def scan(count: int) -> None:
+        redact_out, _ = _scan("/srv/x " + "w " * (5 * count - 1) + "w")
+        assert redact_out.endswith(HIDDEN)
+        out, seen = _scan("; ".join(["/srv/x"] * count))
+        # F fix 7 (W7-1, R1): no early stop, so the paths are one span to the end of the line
+        assert len(seen) == 1
+        assert out == f"<P>{HIDDEN}"
+        out, _ = _scan(" ".join(["/srv/x"] * count))
+        assert out == f"<P>{HIDDEN}"
+
+    growth = median_growth(scan, 5_000, 20_000)
+    assert growth < LINEAR_GROWTH_BOUND, f"{growth:.1f} times as long for 4 times the text"
 
 
 def test_fc6_the_forward_join_window_is_gone():

@@ -26,6 +26,10 @@ silence alarm on `caffeinate -t` timers and `ssh -N` tunnels. Refresh the plugin
 
 ### Fixed
 
+- Redacting text with brackets nested deeper than Python's JSON decoder follows no longer slows
+  down: 200,000 `[` took 0.9 s on Python 3.15 and now takes 0.06 s, and the cost no longer jumps
+  once the nesting passes the decoder's depth. Such nesting ends the search for JSON documents, and
+  the rest of the text is redacted as free text.
 - The plugin's two once-a-day notices (the CLI not found; an older CLI on PATH) are claimed by
   creating the day's marker exclusively, so concurrent hooks can no longer show one twice. Before,
   the marker's age came from `find`, and a check that could not run counted as "over a day old".

@@ -26,6 +26,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.timing import median_growth
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ROOT = REPO_ROOT / "plugin"
 RUN_SH = PLUGIN_ROOT / "hooks" / "run.sh"
@@ -1277,20 +1279,23 @@ def test_session_start_removes_scratch_files_left_over_an_hour_ago(tmp_path, lin
 
 def test_a_large_answer_passes_through_whole_and_in_time(tmp_path):
     # review 0.6.3: read with builtins, a 200 KB answer took a system call per byte and a strip that
-    # grows with the square of the size in a UTF-8 locale, seconds after the CLI had already answered
+    # grows with the square of the size in a UTF-8 locale: 89 times an 8-byte answer through run.sh,
+    # against 1.3 times now (a fixed 3 s before, now a ratio that reads the same on any runner)
     plugin_data = tmp_path / "plugin-data"
-    answer = json.dumps({"systemMessage": "é" + "x" * 200_000})
-    answer_file = tmp_path / "answer.json"
-    answer_file.write_text(answer + "\n", encoding="utf-8")
-    _write_fake_cli(plugin_data / "bin", "agent-postmortem", f'#!/bin/sh\nexec cat "{answer_file}"\n')
+    answers = {}
+    for name, message in (("short", "x"), ("large", "é" + "x" * 200_000)):
+        answers[name] = tmp_path / f"{name}.json"
+        answers[name].write_text(json.dumps({"systemMessage": message}) + "\n", encoding="utf-8")
 
-    started = time.monotonic()
-    result = _run_run_sh("post-tool", path_entries=[], plugin_data=plugin_data,
-                         extra_env={"LC_ALL": "en_US.UTF-8"})
-    took = time.monotonic() - started
+    def answer(name: str) -> None:
+        _write_fake_cli(plugin_data / "bin", "agent-postmortem",
+                        f'#!/bin/sh\nexec cat "{answers[name]}"\n')
+        result = _run_run_sh("post-tool", path_entries=[], plugin_data=plugin_data,
+                             extra_env={"LC_ALL": "en_US.UTF-8"})
+        assert result.returncode == 0 and result.stdout == answers[name].read_text(encoding="utf-8")
 
-    assert result.returncode == 0 and result.stdout == answer + "\n", result.stdout[:200]
-    assert took < 3.0, f"{took:.1f} s"
+    growth = median_growth(answer, "short", "large")
+    assert growth < 4.0, f"a 200 KB answer took {growth:.1f} times as long as an 8-byte one"
 
 
 def _local_date(tz: str) -> str:

@@ -1046,7 +1046,11 @@ def _json_spans(text: str) -> list[tuple[int, int]]:
     A failed attempt is charged the distance to its error plus the cost of the error object
     (the decoder counts newlines up to the error position), and the total is capped at a small
     multiple of the text, so a hostile run of brackets cannot make the pass quadratic (a text
-    past the cap keeps the fail-closed free-text path)."""
+    past the cap keeps the fail-closed free-text path). Nesting deeper than the decoder follows
+    ends the pass: every later try in the same run would recurse as deep again, which on newer
+    Pythons is as deep as the C stack allows (65,000 `[` on 3.15 in a main thread with an 8 MB
+    stack), not the 1,000 levels a try was once charged for (0.6.3: 0.5 to 2.5 s for a text a
+    quarter of which took 4 ms)."""
     spans: list[tuple[int, int]] = []
     decoder = json.JSONDecoder()
     budget = 4 * len(text) + 10_000
@@ -1066,8 +1070,7 @@ def _json_spans(text: str) -> list[tuple[int, int]]:
             budget -= max(exc.pos - start, 0) + 1 + exc.pos // 16
             position = start + 1
         except RecursionError:
-            budget -= 1000
-            position = start + 1
+            break  # the rest of the text keeps the fail-closed free-text path
         else:
             budget -= end - start
             if end < len(text) and text[end] not in _JSON_AFTER:

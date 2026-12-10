@@ -6,7 +6,6 @@ Every fixture is synthetic.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +13,7 @@ import pytest
 from agent_postmortem import redact
 from agent_postmortem.disclosure import DisclosureContext
 from agent_postmortem.redact import Pseudonyms, Redactor, scan_paths
+from tests.timing import LINEAR_GROWTH_BOUND, median_growth
 
 HOME = Path("/home/user")
 HIDDEN = " [text hidden]"
@@ -299,15 +299,39 @@ def test_fc5_json_text_that_does_not_parse_takes_the_free_text_path():
     assert "/srv/x" not in out
 
 
-def test_fc5_json_the_scan_of_hostile_brackets_is_bounded():
-    for hostile in (
-        "[" * 200_000, "{" * 200_000, '{"a":' * 60_000, "[1," * 80_000, "[1,2 " * 80_000,
-        '{"a":1 ' * 50_000, '["x" ' * 80_000,
-    ):
-        start = time.perf_counter()
-        out, _ = _scan(hostile + " /srv/x/y")
+@pytest.mark.parametrize("unit, count", [
+    ("[", 200_000), ("{", 200_000), ('{"a":', 60_000), ("[1,", 80_000), ("[1,2 ", 80_000),
+    ('{"a":1 ', 50_000), ('["x" ', 80_000),
+])
+def test_fc5_json_the_scan_of_hostile_brackets_is_linear(unit, count):
+    # 0.6.3: past the depth the decoder follows (65,000 `[` on Python 3.15 in a main thread with an
+    # 8 MB stack, more with a bigger stack), every try recursed that deep and was charged 1,000, so
+    # a quarter of the text took 4 ms and all of it 0.5 to 2.5 s
+    def scan(text: str) -> None:
+        out, _ = _scan(text)
         assert "/srv/x/y" not in out
-        assert time.perf_counter() - start < 10, "the JSON pass must stay linear"
+
+    growth = median_growth(scan, unit * (count // 4) + " /srv/x/y", unit * count + " /srv/x/y")
+    assert growth < LINEAR_GROWTH_BOUND, f"{growth:.1f} times as long for 4 times the text"
+
+
+def test_fc5_json_nesting_past_the_decoders_depth_ends_the_search_for_documents():
+    # 0.6.3: a document before a too-deep run keeps its value-by-value redaction (its keys and other
+    # values stay), and the rest of the text, a document after the run included, is free text
+    # (fail-closed). 200,000 `[` is past the depth on every Python and stack measured
+    out, _ = _scan('{"a":"/srv/x","s":"failed"} ' + "[" * 200_000 + ' {"b":"/srv/y"}')
+    assert out.startswith('{"a":"<P>","s":"failed"} '), out[:60]
+    assert "/srv/y" not in out
+
+
+def test_the_linearity_check_fails_a_quadratic_pass():
+    # the measure above can fail: a pass that reads the rest of the text at every character
+    def quadratic(text: str) -> None:
+        for at in range(len(text)):
+            text.count("x", at)
+
+    growth = median_growth(quadratic, "y" * 2_000, "y" * 8_000)
+    assert growth >= LINEAR_GROWTH_BOUND, f"{growth:.1f}"
 
 
 def test_fc5_json_many_bracketed_words_do_not_use_up_the_budget_before_a_document():

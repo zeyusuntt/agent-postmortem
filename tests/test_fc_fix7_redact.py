@@ -22,6 +22,7 @@ from tests.test_fc_fix5_redact import (
     _assert_golden,
     _redactor,
 )
+from tests.timing import LINEAR_GROWTH_BOUND, median_growth
 
 PRIVATE7 = (
     "Smith", "Jones", "Client", "Secret", "Archive", "Zqa", "Zqb", "Zqc", "Zqd", "Files",
@@ -358,15 +359,14 @@ def test_fc7_w3_a_windows_path_or_a_foreign_file_host_is_always_an_opaque_span()
 def test_fc7_w1_a_word_of_many_adjacent_fragments_is_not_quadratic(quote):
     """Every path start of a word is checked against the closed fragments of the word (a start
     inside a closed quote ends with it); with 20 000 anchors and 20 000 fragments an all-pairs
-    check takes seconds. The bound is generous: the linear pass takes a few hundredths."""
-    import time
+    check takes seconds. Timed at 5 000 and 20 000 (0.6.3: a fixed 3 s, now a growth ratio)."""
+    def redact(count: int) -> None:
+        # a fresh redactor each time: a shared one would also time its lookup of the values the
+        # earlier calls registered
+        assert "/a" not in _redactor("share")((quote + "/a" + quote) * count)
 
-    r = _redactor("share")
-    text = (quote + "/a" + quote) * 20_000
-    started = time.perf_counter()
-    out = r(text)
-    assert time.perf_counter() - started < 3.0
-    assert "/a" not in out
+    growth = median_growth(redact, 5_000, 20_000)
+    assert growth < LINEAR_GROWTH_BOUND, f"{growth:.1f} times as long for 4 times the text"
 
 
 @pytest.mark.parametrize("level", LEVELS)

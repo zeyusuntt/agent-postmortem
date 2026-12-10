@@ -952,11 +952,12 @@ def test_a_command_that_fails_or_hangs_is_only_a_note(tmp_path, capsys, monkeypa
     _native(tmp_path, monkeypatch, "[]", code=1)
     code, out, _err = _run(m, tmp_path, capsys, monkeypatch, native=True)
     assert code == 0 and "could not be compared" in out and " WARN " not in out, out
-    _native(tmp_path, monkeypatch, "[]", delay="5")
+    # the command would sleep 60 s; the 0.2 s timeout cuts it (30 s of room for a slow runner)
+    _native(tmp_path, monkeypatch, "[]", delay="60")
     monkeypatch.setattr(doctor, "_NATIVE_TIMEOUT_SECONDS", 0.2)
     started = time.monotonic()
     code, out, _err = _run(m, tmp_path, capsys, monkeypatch, native=True)
-    assert time.monotonic() - started < 4 and "could not be compared" in out, out
+    assert time.monotonic() - started < 30 and "could not be compared" in out, out
 
 
 def test_with_no_claude_on_path_it_says_so(tmp_path, capsys, monkeypatch):
