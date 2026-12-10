@@ -5543,10 +5543,12 @@ record that cannot be read still leaves the others named. A caller that needs a 
   samples 126 to 521 ms). There the test times rounds of three, interleaved: the call through
   run.sh, the same interpreter exiting at once through the same run.sh (a bare start), and that
   bare CLI started without run.sh. Each check takes the median of the per-round ratios, so a
-  change of load during the test falls on both sides of every ratio. The call must take under 2
-  bare starts (1.35 on the reference machine at rest, 1.15 under three busy processes per core,
-  2.44 when the console entry also imports `cli`), and run.sh's bare start under 8 direct ones
-  (2.6 at rest, about 4 under that load; 200 ms more in run.sh reads 13). The 150 ms test is
+  change of load during the test falls on both sides of every ratio. The call must take under
+  2.5 bare starts, and run.sh's bare start under 8 direct ones (1.5 with the 0.6.3 run.sh, 2.6
+  before; 200 ms more in run.sh reads 13). The bar was 2 bare starts until 0.6.3 made run.sh 10 to
+  20 ms cheaper, which had padded both sides: a correct build now reads 1.35 on the reference
+  machine and 1.75 to 2.04 in an ubuntu container (1.18 and 1.72 before), and the console entry
+  also importing `cli` reads 3.4 and 7.6 to 8.2 (2.5 and 6.4 before). The 150 ms test is
   skipped when `CI` is set to anything but empty, `0`, `false` or `no`. Measured at load 3 to 6: 58 to
   59 ms median through run.sh, 31 ms for the CLI alone, 58 to 62 ms through run.sh on real
   sessions of 43 to 57 MB with up to 453 subagents; 132 ms median (151 ms max) for a CLI found
@@ -8133,6 +8135,23 @@ before anything is written); every marker/log/install write is gated on
 `mkdir -p "$DATA_DIR"` succeeding first, and when `$DATA_DIR` cannot be
 created at all, run.sh prints nothing whatsoever -- no hint, no marker, no
 log -- and exits 0 (D6).
+
+Scratch files (the capture of the CLI's output, the deadline's pid and status files) live in
+`$DATA_DIR` as `.run.<pid>.<tag><n>` while that directory exists and is writable, named in the
+shell itself. A name is taken by creating the file exclusively (noclobber), so parallel hooks and
+sessions sharing the directory never share a file, and a file left by a killed call whose pid was
+reused is never reused, read or removed: the next counter value is tried (20 times, then
+`mktemp`). With no writable `$DATA_DIR`, `mktemp` is used as before. Each shell removes only the
+files it created, with one `rm`: the main shell from its EXIT trap; a probe or capabilities check
+inside `$( )` and the detached session-start work from their own list, under their own tag. The
+deadline's pid and status files are listed for removal only once its watcher is reaped, so a
+signal that ends run.sh mid-call still leaves the watcher to kill the command at the deadline (D4)
+and leaves those two files behind; at session start, in the background, `.run.*` files over an
+hour old are removed (the longest deadline is 80 s). The pid and status files are read with
+builtins; the CLI's output is read only when it is not empty, with one `cat`, since bash 3.2's
+`read` takes a system call per byte. So a call with nothing new through the bundled CLI starts no
+`mktemp`, `cat` or `dirname` and one `rm`. A CLI found on PATH is probed first, which adds a `cat`
+of its answer, the probe's own `rm` and two `python3` runs that check the answer.
 
 Every `hook` subcommand reads the hook JSON from stdin and:
 - exits silently when `agent_id` is present in the payload at all --

@@ -301,12 +301,15 @@ def test_a_first_check_too_big_for_one_call_reads_on_over_the_next_calls(
 
 # docs/DESIGN.md 4.14.5: a call with nothing new takes under 150 ms through run.sh. A wall-clock
 # budget on a shared CI runner is noise (inbox E47), so CI compares within rounds timed in the same
-# test: the call with a bare start of the same interpreter through the same run.sh (under 2 times;
-# 1.35 on the reference machine at rest, 1.15 under three busy processes per core), and that bare
-# start with the bare CLI started directly (under 8 times; 2.6 at rest, about 4 under that load).
+# test: the call with a bare start of the same interpreter through the same run.sh, and that bare
+# start with the bare CLI started directly (under 8 times; 1.5 with the 0.6.3 run.sh, 2.6 before).
+# The call takes under 2.5 bare starts. Until 0.6.3 the bar was 2, but run.sh then padded both sides
+# with 10 to 20 ms of its own; without it, a correct build reads 1.35 on the reference machine and
+# 1.75 to 2.04 in an ubuntu container (1.18 and 1.72 before), and the import of cli the gate exists
+# to avoid reads 3.4 and 7.6 to 8.2 (2.5 and 6.4 before): 2.5 leaves both sides more room than 2 did.
 # The 150 ms is checked off CI, where it is meant.
 NOTHING_NEW_BUDGET_SECONDS = 0.150
-NOTHING_NEW_MAX_BARE_STARTS = 2.0
+NOTHING_NEW_MAX_BARE_STARTS = 2.5
 RUN_SH_MAX_BARE_STARTS = 8.0
 
 
@@ -315,10 +318,12 @@ def _on_ci() -> bool:
     return os.environ.get("CI", "").strip().lower() not in ("", "0", "false", "no")
 
 
-def _nothing_new_cli(plugin_data: Path, *, bare: bool = False, startup_delay: float = 0.0) -> Path:
+def _nothing_new_cli(plugin_data: Path, *, bare: bool = False, startup_delay: float = 0.0,
+                     first: str = "") -> Path:
     """The CLI run.sh resolves first ($DATA_DIR/bin), started the way uv's script starts it: this
     tree's console entry, or with `bare` the same interpreter exiting at once. `startup_delay`
-    stands in for a shared runner, where every process start costs more."""
+    stands in for a shared runner, where every process start costs more; `first` is shell the CLI
+    runs before it starts (a planted fault)."""
     from test_plugin import _write_fake_cli
 
     code = "import sys; sys.exit(0)" if bare else (
@@ -326,7 +331,7 @@ def _nothing_new_cli(plugin_data: Path, *, bare: bool = False, startup_delay: fl
     # each delayed start leaves a line in `delays`, so a test can tell the sleep ran
     delay = f"sleep {startup_delay}\necho x >> '{plugin_data / 'delays'}'\n" if startup_delay else ""
     return _write_fake_cli(plugin_data / "bin", "agent-postmortem", (
-        "#!/bin/sh\n" + delay
+        "#!/bin/sh\n" + delay + first
         + f"PYTHONPATH='{REPO / 'src'}' exec '{sys.executable}' -c '{code}' \"$@\"\n"
     ))
 
@@ -350,25 +355,36 @@ def _post_tool(command: list[str], plugin_data: Path, payload: str) -> subproces
 
 
 def _time_nothing_new_calls(tmp_path, main_path: Path, *, pairs: int, startup_delay: float = 0.0,
-                            hook_delay: float = 0.0, run_sh_delay: float = 0.0) -> _Timings:
+                            run_sh_delay: float = 0.0, hook_bare_starts: int = 0,
+                            run_sh_direct_starts: int = 0) -> _Timings:
     """Interleaved timings of a post-tool call with nothing new, of a bare start through the same
     run.sh and of the bare CLI started directly, so a burst of load falls on all three of a
-    round. `hook_delay` slows the hook's CLI alone, `run_sh_delay` a copy of run.sh alone."""
+    round. `run_sh_delay` slows a copy of run.sh alone, as a noisy runner does.
+
+    A planted fault is made of the very starts the budget compares, so it costs the same multiple
+    of them under any load and on a runner of any speed (0.6.3 CI: a fault sized from a quiet
+    measurement read under the budget once run.sh ran slower): `hook_bare_starts` makes the hook's
+    CLI first start the bare CLI that many times through the same run.sh, `run_sh_direct_starts`
+    makes run.sh first start the bare CLI directly that many times."""
     from test_plugin import RUN_SH
 
+    hook_data, bare_data = tmp_path / "plugin-data", tmp_path / "plugin-data-bare"
+    bare_cli = bare_data / "bin" / "agent-postmortem"
     script = RUN_SH
-    if run_sh_delay:
+    if run_sh_delay or run_sh_direct_starts:
         text = RUN_SH.read_text(encoding="utf-8")
         assert text.count("\nset -u\n") == 1
+        planted = f"sleep {run_sh_delay}\n" if run_sh_delay else ""
+        planted += f"'{bare_cli}' hook post-tool </dev/null >/dev/null 2>&1\n" * run_sh_direct_starts
         script = tmp_path / "plugin" / "hooks" / "run.sh"
         script.parent.mkdir(parents=True)
-        script.write_text(text.replace("\nset -u\n", f"\nset -u\nsleep {run_sh_delay}\n"),
-                          encoding="utf-8")
+        script.write_text(text.replace("\nset -u\n", f"\nset -u\n{planted}"), encoding="utf-8")
     script = str(script)
     payload = json.dumps(_payload(main_path))
-    hook_data, bare_data = tmp_path / "plugin-data", tmp_path / "plugin-data-bare"
-    _nothing_new_cli(hook_data, startup_delay=startup_delay + hook_delay)
-    bare_cli = _nothing_new_cli(bare_data, bare=True, startup_delay=startup_delay)
+    bare_start = (f"CLAUDE_PLUGIN_DATA='{bare_data}' HOME='{bare_data}'"
+                  f" bash '{script}' post-tool </dev/null >/dev/null 2>&1\n")
+    _nothing_new_cli(hook_data, startup_delay=startup_delay, first=bare_start * hook_bare_starts)
+    assert _nothing_new_cli(bare_data, bare=True, startup_delay=startup_delay) == bare_cli
     runs = (
         (["bash", script, "post-tool"], hook_data),
         (["bash", script, "post-tool"], bare_data),
@@ -455,64 +471,52 @@ def test_a_slow_runner_does_not_fail_the_ci_budget_of_a_correct_build(tmp_path):
     assert failure is None, failure
 
 
-def _fault_scale(tmp_path, main_path: Path) -> _Timings:
-    """This machine's own timings, so a fault can be sized from them and read the same on a
-    runner of any speed (review: a fixed 500 ms in run.sh reads under 8 direct starts once a
-    direct start takes 70 ms)."""
-    return _time_nothing_new_calls(tmp_path / "scale", main_path, pairs=3)
-
-
-def _call_fault_delay(scale: _Timings) -> float:
-    """How long the planted fault makes the hook's CLI wait: 3 quiet bare starts, and at least
-    0.5 s. The budget blames the call when it costs 2 bare starts through run.sh as timed, so the
-    fault must outweigh a bare start even while run.sh is slow on a noisy runner (0.6.3 CI: up to
-    122 ms against a 10 ms direct start)."""
-    return max(3 * statistics.median(scale.bare), 0.5)
-
-
 def test_the_ci_budget_fails_a_call_that_got_slower_through_run_sh(tmp_path):
-    # review: the timing harness itself must see the call alone get slower (the hook's CLI alone
-    # waits 3 bare starts), not just the comparator on numbers
+    # review: the timing harness itself must see the call alone get slower, not just the comparator
+    # on numbers: the hook's CLI first makes 3 bare starts through the same run.sh
     main_path = _session(tmp_path)
     _running_background_agent(main_path, aid(95))
-    delay = _call_fault_delay(_fault_scale(tmp_path, main_path))
-    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, hook_delay=delay)
+    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, hook_bare_starts=3)
     failure = _ci_budget_failure(timings.hook, timings.bare, timings.direct)
     assert failure is not None and failure.startswith("the call:"), failure
 
 
 def test_a_slow_call_is_blamed_even_while_run_sh_is_slow_on_a_noisy_runner(tmp_path):
-    # 0.6.3 CI (ubuntu 3.14): the bare start through run.sh took 33 to 122 ms against a 10 ms
-    # direct start, so a planted call of 3 quiet bare starts no longer cost 2 bare starts through
-    # the slow run.sh, and the budget blamed run.sh. Here run.sh is 200 ms slower during the timed
-    # run, as on that runner; the planted call must still be the one blamed
+    # 0.6.3 CI: the bare start through run.sh took 33 to 122 ms against a 10 ms direct start on
+    # ubuntu, and 383 to 555 ms against 47 to 59 ms on macOS with 200 ms planted in run.sh. A call
+    # fault sized from a quiet run.sh (3 quiet bare starts, at least 0.5 s) then cost under 2 bare
+    # starts through the slow run.sh, and the budget blamed run.sh. Here run.sh is 0.5 s slower; the
+    # planted call is made of bare starts through this same run.sh, so it is still the one blamed
     main_path = _session(tmp_path)
     _running_background_agent(main_path, aid(95))
-    delay = _call_fault_delay(_fault_scale(tmp_path, main_path))
-    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, hook_delay=delay,
-                                      run_sh_delay=0.2)
+    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=3, hook_bare_starts=3,
+                                      run_sh_delay=0.5)
     failure = _ci_budget_failure(timings.hook, timings.bare, timings.direct)
     assert failure is not None and failure.startswith("the call:"), failure
 
 
 def test_the_ci_budget_fails_a_run_sh_that_got_slower(tmp_path):
-    # review: and run.sh alone get slower (12 direct starts more), which the bare start through it
-    # shares
+    # review: and run.sh alone get slower, which the bare start through it shares: run.sh first
+    # starts the bare CLI directly 12 times (a fixed 500 ms reads under 8 direct starts once a
+    # direct start takes 70 ms)
     main_path = _session(tmp_path)
     _running_background_agent(main_path, aid(95))
-    delay = 12 * statistics.median(_fault_scale(tmp_path, main_path).direct)
-    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, run_sh_delay=delay)
+    timings = _time_nothing_new_calls(tmp_path, main_path, pairs=5, run_sh_direct_starts=12)
     failure = _ci_budget_failure(timings.hook, timings.bare, timings.direct)
     assert failure is not None and failure.startswith("run.sh:"), failure
 
 
-def test_the_ci_budget_fails_a_call_that_costs_more_than_two_bare_starts():
-    # measured on the reference machine at rest: the bare CLI started directly 19 ms, through run.sh
-    # 46 ms, the call 62 ms, and 112 ms when the console entry also imports cli (what the gate
-    # exists to avoid)
-    assert _ci_budget_failure([0.062] * 9, [0.046] * 9, [0.019] * 9) is None
-    failure = _ci_budget_failure([0.112] * 9, [0.046] * 9, [0.019] * 9)
-    assert failure is not None and "2.43 times" in failure, failure
+def test_the_ci_budget_fails_a_call_that_costs_more_than_two_and_a_half_bare_starts():
+    # medians measured with the 0.6.3 run.sh, which no longer pads both sides with 10 to 20 ms of its
+    # own. Reference machine (load 10): the bare CLI started directly 15 ms, through run.sh 22 ms,
+    # the call 30 ms, and 77 ms when the console entry also imports cli (what the gate exists to
+    # avoid). An ubuntu container (Python 3.12): 5, 8, 16 and 72 ms
+    assert _ci_budget_failure([0.030] * 9, [0.022] * 9, [0.015] * 9) is None
+    failure = _ci_budget_failure([0.077] * 9, [0.022] * 9, [0.015] * 9)
+    assert failure is not None and "3.50 times" in failure, failure
+    assert _ci_budget_failure([0.016] * 9, [0.008] * 9, [0.005] * 9) is None
+    failure = _ci_budget_failure([0.072] * 9, [0.008] * 9, [0.005] * 9)
+    assert failure is not None and "9.00 times" in failure, failure
 
 
 def test_the_ci_budget_reads_each_pair_under_its_own_load():

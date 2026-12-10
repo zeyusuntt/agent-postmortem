@@ -980,3 +980,225 @@ sleep 60
     took = time.monotonic() - started
     assert result.returncode == 0 and (markers / "started").exists(), result
     assert took < 10.0, f"{took:.1f} s against the hook's 10 s"
+
+
+# --- run.sh: scratch files live in the data dir, few programs per call (DESIGN 7.2) ----------
+
+# A bundled CLI that starts no program of its own: builtins only.
+_FAKE_CLI_BUILTINS_ONLY = r"""#!/usr/bin/env bash
+IFS= read -r payload
+printf '{"systemMessage": "%s"}\n' "$payload"
+exit 0
+"""
+
+
+def _bundled_cli(plugin_data: Path) -> None:
+    _write_fake_cli(plugin_data / "bin", "agent-postmortem", _FAKE_CLI_BUILTINS_ONLY)
+
+
+# The same CLI with nothing to say.
+_FAKE_CLI_SILENT_BUILTINS_ONLY = "#!/usr/bin/env bash\nexit 0\n"
+
+
+def _scratch_left(plugin_data: Path) -> list[str]:
+    return sorted(p.name for p in plugin_data.iterdir() if p.name.startswith(".run."))
+
+
+@pytest.mark.parametrize("speaks", [False, True], ids=["nothing-new", "an-answer"])
+def test_a_post_tool_call_with_a_bundled_cli_starts_no_mktemp_or_dirname_and_one_rm(tmp_path, speaks):
+    # a call with nothing new (the common case) starts no cat either; an answer costs one cat
+    wrappers = tmp_path / "wrappers"
+    wrappers.mkdir()
+    log = tmp_path / "programs.log"
+    for name in ("mktemp", "cat", "rm", "dirname"):
+        real = shutil.which(name, path=SAFE_SYSTEM_PATH)
+        assert real, name
+        _write_fake_cli(wrappers, name, f'#!/bin/sh\necho {name} >> "{log}"\nexec "{real}" "$@"\n')
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    _write_fake_cli(plugin_data / "bin", "agent-postmortem",
+                    _FAKE_CLI_BUILTINS_ONLY if speaks else _FAKE_CLI_SILENT_BUILTINS_ONLY)
+
+    result = _run_run_sh("post-tool", path_entries=[str(wrappers)], plugin_data=plugin_data, stdin="one\n")
+
+    assert result.returncode == 0, result
+    if speaks:
+        assert json.loads(result.stdout) == {"systemMessage": "one"}, result
+    else:
+        assert result.stdout == "", result
+    started = log.read_text().split() if log.exists() else []
+    assert not {"mktemp", "dirname"} & set(started), started
+    assert started.count("cat") == (1 if speaks else 0), started
+    assert started.count("rm") <= 1, started
+    assert _scratch_left(plugin_data) == []
+
+
+def test_parallel_post_tool_calls_sharing_one_data_dir_never_cross_talk_or_leave_scratch_files(tmp_path):
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    _bundled_cli(plugin_data)
+    env = {"PATH": SAFE_SYSTEM_PATH, "CLAUDE_PLUGIN_DATA": str(plugin_data), "HOME": str(plugin_data)}
+    procs = []
+    for i in range(8):
+        p = subprocess.Popen(["bash", str(RUN_SH), "post-tool"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+        p.stdin.write(f"payload-{i}\n")
+        p.stdin.close()
+        procs.append(p)
+    for i, p in enumerate(procs):
+        out = p.stdout.read()
+        p.wait(timeout=30)
+        assert json.loads(out) == {"systemMessage": f"payload-{i}"}, (i, out)
+        assert p.stderr.read() == ""
+    assert [x.name for x in plugin_data.iterdir() if x.name.startswith(".run.")] == []
+
+
+def test_a_stale_scratch_file_with_the_same_pid_is_neither_read_nor_removed(tmp_path):
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+    _bundled_cli(plugin_data)
+    # exec keeps the shell's pid, so the names run.sh would take first (.run.<pid>.1 to .3) are
+    # known before it starts: a killed call's leftovers with a reused pid.
+    launcher = (f'for n in 1 2 3 4; do printf STALE > "{plugin_data}/.run.$$.$n"; done\n'
+                f'exec bash "{RUN_SH}" post-tool\n')
+    env = {"PATH": SAFE_SYSTEM_PATH, "CLAUDE_PLUGIN_DATA": str(plugin_data), "HOME": str(plugin_data)}
+    result = subprocess.run(["bash", "-c", launcher], input="fresh\n", env=env,
+                            capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 0 and result.stderr == ""
+    assert json.loads(result.stdout) == {"systemMessage": "fresh"}
+    left = sorted(x for x in plugin_data.iterdir() if x.name.startswith(".run."))
+    assert len(left) == 4 and all(x.read_text() == "STALE" for x in left), left
+
+
+@pytest.mark.parametrize("event", ["post-tool", "session-start"])
+def test_a_call_through_a_cli_on_path_leaves_no_scratch_file(tmp_path, event):
+    # review 0.6.3: the PATH probe and the capabilities check run inside $( ) and remove their own
+    # files; a CLI with nothing to say sends session-start through the capabilities check too
+    bin_dir = tmp_path / "bin"
+    _write_fake_cli(bin_dir, "agent-postmortem", (
+        "#!/usr/bin/env bash\n"
+        'if [ "$2" = "capabilities" ]; then printf \'{"protocol": 1, "hooks": ["stop-watch"]}\\n\'; fi\n'
+        "exit 0\n"))
+    plugin_data = tmp_path / "plugin-data"
+    plugin_data.mkdir()
+
+    result = _run_run_sh(event, path_entries=[str(bin_dir)], plugin_data=plugin_data)
+
+    assert result.returncode == 0 and result.stdout == "", result
+    assert _scratch_left(plugin_data) == []
+
+
+def _wait_for(predicate, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_the_detached_session_start_work_never_removes_the_scratch_names_run_sh_used(tmp_path):
+    # review 0.6.3: the detached upgrade outlives run.sh, whose pid a later call can then take, and
+    # that call's files then carry the names run.sh used (.run.<pid>.1 to 3): they are not its own
+    plugin_data = tmp_path / "plugin-data"
+    _write_fake_cli(plugin_data / "bin", "agent-postmortem", (
+        "#!/usr/bin/env bash\n"
+        'if [ "$2" = "capabilities" ]; then printf \'{"protocol": 1, "version": "0.0.1"}\\n\'; exit 0; fi\n'
+        "exit 0\n"))
+    uv_started = tmp_path / "uv-started"
+    _write_fake_cli(tmp_path / "uv-bin", "uv", f'#!/bin/sh\necho x >> "{uv_started}"\nsleep 2\nexit 0\n')
+    env = {"PATH": f"{tmp_path / 'uv-bin'}:{SAFE_SYSTEM_PATH}", "CLAUDE_PLUGIN_DATA": str(plugin_data),
+           "HOME": str(plugin_data)}
+    proc = subprocess.Popen(["bash", str(RUN_SH), "session-start"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+    proc.communicate('{"source": "startup"}', timeout=30)
+    assert proc.returncode == 0
+    later = [plugin_data / f".run.{proc.pid}.{n}" for n in (1, 2, 3)]
+    for path in later:
+        path.write_text("a later call's")
+
+    # the detached work holds the install lock until it is done with its own files
+    assert _wait_for(uv_started.exists, 15), "the upgrade never started"
+    assert _wait_for(lambda: not (plugin_data / "install.lock").exists(), 15), "it never ended"
+    assert all(path.read_text() == "a later call's" for path in later)
+    assert _scratch_left(plugin_data) == [path.name for path in later]
+
+
+def test_a_signal_to_run_sh_mid_call_still_leaves_the_hung_cli_to_its_deadline(tmp_path):
+    # review 0.6.3: run.sh's EXIT trap removed the deadline's pid file while the watcher still needed
+    # it, so a CLI that hung past its deadline was never killed (D4)
+    plugin_data = tmp_path / "plugin-data"
+    cli_pid_file = tmp_path / "cli.pid"
+    _write_fake_cli(plugin_data / "bin", "agent-postmortem",
+                    f'#!/bin/sh\necho $$ > "{cli_pid_file}"\nexec sleep 30\n')
+    env = {"PATH": SAFE_SYSTEM_PATH, "CLAUDE_PLUGIN_DATA": str(plugin_data), "HOME": str(plugin_data),
+           "AGENT_POSTMORTEM_HOOK_DEADLINE_SECONDS": "2"}
+    proc = subprocess.Popen(["bash", str(RUN_SH), "post-tool"], stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    proc.stdin.write(b"{}")
+    proc.stdin.close()
+    assert _wait_for(lambda: cli_pid_file.exists() and cli_pid_file.read_text().strip(), 10)
+    cli_pid = int(cli_pid_file.read_text())
+    try:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+        def gone() -> bool:
+            try:
+                os.kill(cli_pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        assert _wait_for(gone, 8), "the hung CLI outlived its 2 s deadline"
+    finally:
+        try:
+            os.kill(cli_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["dir", "symlinked-dir"])
+def test_session_start_removes_scratch_files_left_over_an_hour_ago(tmp_path, linked):
+    # a call ended by a signal leaves its files; none is ever read again, and an hour later they go.
+    # Review 0.6.3: find does not enter a start directory that is a symlink unless told to
+    plugin_data = tmp_path / "plugin-data"
+    _write_fake_cli(plugin_data / "bin", "agent-postmortem", _FAKE_CLI_SILENT_BUILTINS_ONLY)
+    given = plugin_data
+    if linked:
+        given = tmp_path / "plugin-data-link"
+        given.symlink_to(plugin_data, target_is_directory=True)
+    an_hour_ago = time.time() - 3700
+    old = plugin_data / ".run.4242.1"
+    fresh = plugin_data / ".run.4242.2"
+    old_log = plugin_data / "install.log"
+    for path in (old, fresh, old_log):
+        path.write_text("")
+    for path in (old, old_log):
+        os.utime(path, (an_hour_ago, an_hour_ago))
+
+    result = _run_run_sh("session-start", path_entries=[], plugin_data=given,
+                         stdin='{"source": "startup"}')
+
+    assert result.returncode == 0, result
+    assert _wait_for(lambda: not old.exists(), 10), "the stale scratch file is still there"
+    assert fresh.exists() and old_log.exists()
+
+
+def test_a_large_answer_passes_through_whole_and_in_time(tmp_path):
+    # review 0.6.3: read with builtins, a 200 KB answer took a system call per byte and a strip that
+    # grows with the square of the size in a UTF-8 locale, seconds after the CLI had already answered
+    plugin_data = tmp_path / "plugin-data"
+    answer = json.dumps({"systemMessage": "é" + "x" * 200_000})
+    answer_file = tmp_path / "answer.json"
+    answer_file.write_text(answer + "\n", encoding="utf-8")
+    _write_fake_cli(plugin_data / "bin", "agent-postmortem", f'#!/bin/sh\nexec cat "{answer_file}"\n')
+
+    started = time.monotonic()
+    result = _run_run_sh("post-tool", path_entries=[], plugin_data=plugin_data,
+                         extra_env={"LC_ALL": "en_US.UTF-8"})
+    took = time.monotonic() - started
+
+    assert result.returncode == 0 and result.stdout == answer + "\n", result.stdout[:200]
+    assert took < 3.0, f"{took:.1f} s"

@@ -45,6 +45,12 @@ silence alarm on `caffeinate -t` timers and `ssh -N` tunnels. Refresh the plugin
 
 ### Changed
 
+- The plugin's hook script starts fewer programs per tool call. A call with nothing new, through the
+  CLI the plugin installed, starts no `mktemp`, `cat` or `dirname` and one `rm`, so the script's own
+  cost on a post-tool call fell from about 25 ms to 7 ms on a quiet Mac and from about 45 ms to 12 ms
+  on a busy one; on a GitHub macOS runner it had reached about 130 to 300 ms. Its scratch files now
+  live in the plugin's data directory, each created exclusively so parallel hooks never share one; a
+  call ended by a signal leaves its files behind, and session start removes those over an hour old.
 - `timeout -s 9 N cmd` counts as bounded, like `timeout -s KILL N cmd`: the Stop-time deadline request
   no longer asks about it and `status` does not tell it as silent. Other numeric signals are still not
   read, so `timeout -s 15 N cmd` is asked about as before.

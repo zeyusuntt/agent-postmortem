@@ -53,10 +53,6 @@ if [ -z "${AGENT_POSTMORTEM_DEBUG:-}" ]; then
     exec 2>/dev/null
 fi
 
-# hooks/run.sh -> plugin root is one directory up.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)"
-PLUGIN_JSON="$PLUGIN_ROOT/.claude-plugin/plugin.json"
 # The CLI install sources (docs/DESIGN.md 7.3): PyPI at the plugin version first, then the
 # public repository at the tag v<plugin version> if that install fails.
 PYPI_PACKAGE="agent-postmortem"
@@ -75,8 +71,82 @@ else
     DATA_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-postmortem/plugin"
 fi
 
-_tmpfile() {
-    mktemp 2>/dev/null || printf '%s' "${DATA_DIR}/.run.$$.$RANDOM"
+# Scratch files (docs/DESIGN.md 7.2): every program a per-call hook starts costs milliseconds, so
+# while $DATA_DIR exists and is writable the scratch files are named there, in this shell, with no
+# mktemp: "$DATA_DIR/.run.$$.<tag><n>". The counter lives in the shell that calls _scratch, which
+# sets REPLY (a name handed out inside $( ) would repeat). Parallel hooks and other sessions share
+# the dir, and a killed call can leave a file whose pid is later reused: a name is taken only by
+# creating it exclusively (noclobber), so a file that already exists is never reused, read or
+# removed here; the next counter value is tried instead (at most 20 times, then mktemp). Only the
+# files this shell created are ever removed (_SCRATCH_FILES), never a pattern.
+_SCRATCH_TAG=""
+_SCRATCH_N=0
+_SCRATCH_FILES=()
+
+# A subshell that removes its own scratch files ($( ) callers, the detached session-start work)
+# starts its own list and tag: $$ is still the main shell's pid there, the inherited list names the
+# main shell's files, and the detached subshell outlives the main shell, whose pid (and so its
+# names) a later call can then take.
+_scratch_subshell() {
+    _SCRATCH_TAG="$1"
+    _SCRATCH_FILES=()
+}
+
+_list_scratch() {
+    _SCRATCH_FILES[${#_SCRATCH_FILES[@]}]="$1"
+}
+
+# REPLY = a new scratch file, listed for removal at the end unless $1 is "unlisted" (the caller
+# lists it once nothing else still uses it).
+_scratch() {
+    REPLY=""
+    if [ -d "$DATA_DIR" ] && [ -w "$DATA_DIR" ]; then
+        scratch_tries=0
+        set -C
+        while [ "$scratch_tries" -lt 20 ]; do
+            scratch_tries=$((scratch_tries + 1))
+            _SCRATCH_N=$((_SCRATCH_N + 1))
+            if : >"$DATA_DIR/.run.$$.$_SCRATCH_TAG$_SCRATCH_N" 2>/dev/null; then
+                REPLY="$DATA_DIR/.run.$$.$_SCRATCH_TAG$_SCRATCH_N"
+                break
+            fi
+        done
+        set +C
+    fi
+    if [ -z "$REPLY" ]; then
+        REPLY="$(mktemp 2>/dev/null)" || REPLY="${DATA_DIR}/.run.$$.$RANDOM"
+    fi
+    [ "${1:-}" = unlisted ] || _list_scratch "$REPLY"
+}
+
+# One rm for every scratch file this shell handed out.
+_remove_scratch() {
+    if [ "${#_SCRATCH_FILES[@]}" -gt 0 ]; then
+        rm -f "${_SCRATCH_FILES[@]}" 2>/dev/null
+        _SCRATCH_FILES=()
+    fi
+}
+
+# REPLY = the content of file $1 with trailing newlines stripped, as $(cat "$1") gives it, using
+# only builtins. Empty when the file is missing. For files of a few bytes (a pid, an exit status):
+# bash 3.2's read takes a system call per byte, and the strip below grows with the square of the
+# size in a UTF-8 locale (32 KB: 0.6 s), so a CLI's output is read with _read_output instead.
+_read_file() {
+    REPLY=""
+    IFS= read -r -d '' REPLY 2>/dev/null <"$1"
+    while [ "${REPLY%$'\n'}" != "$REPLY" ]; do
+        REPLY="${REPLY%$'\n'}"
+    done
+}
+
+# REPLY = a CLI's output in file $1, as $(cat "$1") gives it. An empty file (a call with nothing
+# new, the common case) is not read at all, so it starts no program; any other output, of any size,
+# costs one cat.
+_read_output() {
+    REPLY=""
+    if [ -s "$1" ]; then
+        REPLY="$(cat "$1" 2>/dev/null)"
+    fi
 }
 
 # docs/DESIGN.md 7.2's D6: mkdir -p DATA_DIR, gating every later write on
@@ -115,8 +185,10 @@ _run_with_deadline() {
     # regardless of that job-control side effect (docs/DESIGN.md 7.2's
     # D10: exact bytes, unmodified, must still reach the launched command).
     exec 8<&0
-    pid_file="$(_tmpfile)"
-    status_file="$(_tmpfile)"
+    _scratch unlisted
+    pid_file="$REPLY"
+    _scratch unlisted
+    status_file="$REPLY"
 
     # This whole wrapper runs as one background job so the deadline
     # watcher below and the main script can each proceed independently of
@@ -146,7 +218,8 @@ _run_with_deadline() {
     # block long after run.sh itself has exited.
     (
         sleep "$deadline_seconds"
-        child_pid="$(cat "$pid_file" 2>/dev/null)"
+        _read_file "$pid_file"
+        child_pid="$REPLY"
         if [ -n "$child_pid" ]; then
             pgid="$(ps -o pgid= -p "$child_pid" 2>/dev/null | tr -d '[:space:]')"
             if [ -n "$pgid" ]; then
@@ -160,16 +233,22 @@ _run_with_deadline() {
     watcher_pid=$!
 
     wait "$wrapper_pid" 2>/dev/null
-    status="$(cat "$status_file" 2>/dev/null)"
+    _read_file "$status_file"
+    status="$REPLY"
 
     # Cleanup, from a trap-like sequence run unconditionally here (not an
     # actual `trap`, since this function can be called more than once per
     # script invocation and each call's cleanup is local to it): stop the
-    # watcher's own sleep so it never outlives this function, then remove
-    # the temp files.
+    # watcher's own sleep so it never outlives this function. The scratch files are removed
+    # once, by the caller (_remove_scratch, or the EXIT trap in the main shell).
     kill "$watcher_pid" 2>/dev/null
     wait "$watcher_pid" 2>/dev/null
-    rm -f "$pid_file" "$status_file" 2>/dev/null
+    # Listed for removal only now: a signal that ends this script while the command runs must not
+    # take the pid file from the watcher, which would then kill nothing at the deadline (D4), or the
+    # status file from the wrapper. Such a call leaves the two files behind instead, never to be read
+    # again (names are taken exclusively), for the sweep at session start.
+    _list_scratch "$pid_file"
+    _list_scratch "$status_file"
 
     if [ -z "$status" ]; then
         status=137  # killed before it recorded its own real exit status
@@ -283,12 +362,15 @@ _probe_path_cli() {
     # 3 s), which is just when a CLI was installed. A probe that ran out of time gets one more try;
     # one that answered wrongly does not. The file is no longer new by then. Not on a per-call
     # event: each tool call would pay for a CLI that hangs, and the next call catches up anyway.
+    _scratch_subshell p # runs inside $( )
     for probe_attempt in $PROBE_TRIES; do
-        out_file="$(_tmpfile)"
+        _scratch
+        out_file="$REPLY"
         _run_with_deadline "$PROBE_DEADLINE" agent-postmortem hook capabilities >"$out_file" 2>/dev/null </dev/null
         probe_status=$?
-        probe_output="$(cat "$out_file" 2>/dev/null)"
-        rm -f "$out_file" 2>/dev/null
+        _read_output "$out_file"
+        probe_output="$REPLY"
+        _remove_scratch
         _looks_like_capabilities_v1 "$probe_output" && return 0
         [ "$probe_status" -eq 137 ] || return 1
     done
@@ -334,7 +416,9 @@ _try_lock() {
     return 1
 }
 
+# The scratch files go first: a released install lock then means this shell is done with them.
 _release_locks() {
+    _remove_scratch
     for lock_dir in $_LOCKS_HELD; do
         rmdir "$lock_dir" 2>/dev/null
     done
@@ -361,7 +445,10 @@ _print_missing_cli_hint_if_due() {
 _plugin_version() {
     # A crude, dependency-free extraction of "version": "X" from
     # plugin.json; avoids requiring jq or python3 just to read one field.
-    sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_JSON" 2>/dev/null | head -n 1
+    # hooks/run.sh -> plugin root is one directory up. Only session-start needs it.
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+    plugin_root="$(cd "$script_dir/.." >/dev/null 2>&1 && pwd)"
+    sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$plugin_root/.claude-plugin/plugin.json" 2>/dev/null | head -n 1
 }
 
 # docs/DESIGN.md 7.3: the plugin's network action (with _maybe_upgrade_bundled, 4.14.11).
@@ -402,10 +489,13 @@ _maybe_install() {
 
 # What a CLI's `hook capabilities` says, when it is a well-formed answer.
 _cli_capabilities() {
-    out_file="$(_tmpfile)"
+    _scratch_subshell c # runs inside $( )
+    _scratch
+    out_file="$REPLY"
     _run_with_deadline 2 "$1" hook capabilities >"$out_file" 2>/dev/null </dev/null
-    caps="$(cat "$out_file" 2>/dev/null)"
-    rm -f "$out_file" 2>/dev/null
+    _read_output "$out_file"
+    caps="$REPLY"
+    _remove_scratch
     _looks_like_capabilities_v1 "$caps" || return 0
     printf '%s' "$caps"
 }
@@ -552,7 +642,8 @@ if [ "$PROBE_TRIES" != "1" ] && [ "$SECONDS" -ge "$PROBE_DEADLINE" ]; then
     [ "$HOOK_DEADLINE" -ge 1 ] || HOOK_DEADLINE=1
 fi
 
-out_file="$(_tmpfile)"
+_scratch
+out_file="$REPLY"
 # No stdin redirection here at all: this inherits run.sh's own stdin
 # exactly as Claude Code gave it -- byte for byte, trailing newline
 # included (docs/DESIGN.md 7.2's D10) -- all the way through
@@ -560,8 +651,8 @@ out_file="$(_tmpfile)"
 # touches fd 0 for the command they launch.
 _run_with_deadline "$HOOK_DEADLINE" "$CLI" hook "$EVENT" >"$out_file" 2>/dev/null
 cli_status=$?
-cli_output="$(cat "$out_file" 2>/dev/null)"
-rm -f "$out_file" 2>/dev/null
+_read_output "$out_file"
+cli_output="$REPLY"
 
 if [ "$cli_status" -eq 0 ] && [ -n "$cli_output" ] && _looks_like_json_object "$cli_output"; then
     printf '%s\n' "$cli_output"
@@ -569,11 +660,23 @@ else
     _print_old_cli_hint_if_due
 fi
 
+# docs/DESIGN.md 7.2: a call ended by a signal (an outer hook timeout, say) leaves its scratch
+# files behind. They are never read again, since names are taken exclusively; at session start
+# those over an hour old are removed. No call keeps one that long: the longest deadline is 80 s.
+_sweep_stale_scratch() {
+    [ -d "$DATA_DIR" ] || return 0
+    # the trailing slash: find enters a start directory that is a symlink only when told to
+    find "$DATA_DIR/" -maxdepth 1 -type f -name '.run.*' -mmin +60 -exec rm -f {} + 2>/dev/null
+}
+
 # docs/DESIGN.md 4.14.11: the upgrade runs detached, after this hook's output, with every fd
-# severed from the hook's pipes, so it never delays the session or holds its stdout open.
+# severed from the hook's pipes, so it never delays the session or holds its stdout open. The
+# sweep of stale scratch files runs there too.
 if [ "$EVENT" = "session-start" ]; then
     (
+        _scratch_subshell u
         trap _release_locks EXIT
+        _sweep_stale_scratch
         _maybe_upgrade_bundled
     ) </dev/null >/dev/null 2>&1 &
 fi
